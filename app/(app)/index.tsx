@@ -4,7 +4,13 @@ import {
   useLocalSearchParams,
   useRouter,
 } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -18,8 +24,14 @@ import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { ExpenseMiniRow } from '../../components/ExpenseMiniRow';
 import { LoadingScreen } from '../../components/LoadingScreen';
 import { MonthPicker } from '../../components/MonthPicker';
+import { Button } from '../../components/ds/Button';
 import { ListRow } from '../../components/ds/ListRow';
+import {
+  SearchField,
+  type SearchFieldTrailingAction,
+} from '../../components/ds/SearchField';
 import { StatusBanner } from '../../components/ds/StatusBanner';
+import { useAuth } from '../../contexts/AuthContext';
 import { useHomeCurrency } from '../../contexts/HomeCurrencyContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { useSecondaryCurrency } from '../../contexts/SecondaryCurrencyContext';
@@ -62,6 +74,10 @@ import {
   resolveHomeRowHeader,
 } from '../../lib/homeRowPresentation';
 import { type Currency, formatMoney } from '../../lib/money';
+import {
+  buildPurchaseSearchIndex,
+  searchPurchaseIndex,
+} from '../../lib/purchaseSearch';
 import { theme, type Colors } from '../../lib/theme';
 
 export { buildPurchaseUnits } from '../../lib/homePurchaseGrouping';
@@ -432,7 +448,7 @@ function monthFromParam(value: string | string[] | undefined) {
   }
 }
 
-export default function HomeScreen() {
+function HomeScreenContent() {
   const router = useRouter();
   const { t, locale } = useLanguage();
   const { homeCurrency, loading: homeCurrencyLoading } = useHomeCurrency();
@@ -447,6 +463,8 @@ export default function HomeScreen() {
     requestedMonth ?? currentMonth,
   );
   const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState('');
   const [retryKey, setRetryKey] = useState(0);
@@ -457,7 +475,16 @@ export default function HomeScreen() {
   const [expandedUnitKeys, setExpandedUnitKeys] = useState<Set<string>>(
     () => new Set(),
   );
+  const [searchCollapsedDays, setSearchCollapsedDays] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [searchExpandedUnitKeys, setSearchExpandedUnitKeys] = useState<
+    Set<string>
+  >(() => new Set());
   const [unitVisibleCounts, setUnitVisibleCounts] = useState<
+    Record<string, number>
+  >({});
+  const [searchUnitVisibleCounts, setSearchUnitVisibleCounts] = useState<
     Record<string, number>
   >({});
   const [pendingPurchaseDelete, setPendingPurchaseDelete] =
@@ -476,6 +503,19 @@ export default function HomeScreen() {
       rates: [],
     });
   const [secondaryRatesLoading, setSecondaryRatesLoading] = useState(false);
+  const expenseRequestRef = useRef(0);
+  const visibleMonthRef = useRef(visibleMonth);
+  visibleMonthRef.current = visibleMonth;
+
+  const searchActive = searchQuery.trim().length > 0;
+  const datasetReady = loadedMonth === visibleMonth;
+  const searchFieldTrailingAction: SearchFieldTrailingAction =
+    searchQuery.length > 0
+      ? {
+          onTrailingIconPress: () => setSearchQuery(''),
+          trailingIconAccessibilityLabel: t('home.clearSearchA11y'),
+        }
+      : {};
 
   useEffect(() => {
     if (requestedMonth) {
@@ -487,37 +527,53 @@ export default function HomeScreen() {
     setCollapsedDays(new Set());
     setExpandedUnitKeys(new Set());
     setUnitVisibleCounts({});
+    setSearchCollapsedDays(new Set());
+    setSearchExpandedUnitKeys(new Set());
+    setSearchUnitVisibleCounts({});
     setPurchaseErrorMessage('');
   }, [visibleMonth]);
 
+  useEffect(() => {
+    if (!searchActive) {
+      setSearchCollapsedDays(new Set());
+      setSearchExpandedUnitKeys(new Set());
+      setSearchUnitVisibleCounts({});
+    }
+  }, [searchActive]);
+
+  const monthlyExpenses = useMemo(
+    () => (loadedMonth === visibleMonth ? expenses : []),
+    [expenses, loadedMonth, visibleMonth],
+  );
+
   const needsAttentionExpenses = useMemo(
     () =>
-      expenses.filter(
+      monthlyExpenses.filter(
         (expense) =>
           expense.categorySlug === 'uncategorized' ||
           expense.fxRateDate === null,
       ),
-    [expenses],
+    [monthlyExpenses],
   );
   const visibleExpenses = useMemo(
     () =>
       needsAttentionOnly && needsAttentionExpenses.length > 0
         ? needsAttentionExpenses
-        : expenses,
-    [expenses, needsAttentionExpenses, needsAttentionOnly],
+        : monthlyExpenses,
+    [monthlyExpenses, needsAttentionExpenses, needsAttentionOnly],
   );
   const anchorRateKey = `${visibleMonth}:${homeCurrency}`;
   const neededAnchorRateDates = useMemo(
     () => [
       ...new Set(
-        visibleExpenses
+        monthlyExpenses
           .filter((expense) =>
             expensesNeedAnchorRate([expense], homeCurrency),
           )
           .map((expense) => expense.occurredOn),
       ),
     ],
-    [homeCurrency, visibleExpenses],
+    [homeCurrency, monthlyExpenses],
   );
   const neededAnchorRateDatesKey = neededAnchorRateDates.join(',');
   const needsAnchorRates =
@@ -576,14 +632,14 @@ export default function HomeScreen() {
 
     return [
       ...new Set(
-        expenses
+        monthlyExpenses
           .filter((expense) =>
             expensesNeedAnchorRate([expense], secondaryCurrency),
           )
           .map((expense) => expense.occurredOn),
       ),
     ];
-  }, [expenses, secondaryCurrency]);
+  }, [monthlyExpenses, secondaryCurrency]);
   const neededSecondaryRateDatesKey = neededSecondaryRateDates.join(',');
   const needsSecondaryRates =
     showSecondaryCurrency &&
@@ -634,23 +690,38 @@ export default function HomeScreen() {
   useFocusEffect(
     useCallback(() => {
       let active = true;
+      const requestMonth = visibleMonth;
+      const requestId = (expenseRequestRef.current += 1);
       setLoading(true);
       setErrorMessage('');
 
-      void listExpensesByMonth(visibleMonth)
+      void listExpensesByMonth(requestMonth)
         .then((loadedExpenses) => {
-          if (active) {
+          if (
+            active &&
+            requestId === expenseRequestRef.current &&
+            visibleMonthRef.current === requestMonth
+          ) {
             setExpenses(loadedExpenses);
+            setLoadedMonth(requestMonth);
           }
         })
         .catch((error: unknown) => {
           console.error('Unable to load month expenses:', error);
-          if (active) {
+          if (
+            active &&
+            requestId === expenseRequestRef.current &&
+            visibleMonthRef.current === requestMonth
+          ) {
             setErrorMessage(t('home.errorLoad'));
           }
         })
         .finally(() => {
-          if (active) {
+          if (
+            active &&
+            requestId === expenseRequestRef.current &&
+            visibleMonthRef.current === requestMonth
+          ) {
             setLoading(false);
           }
         });
@@ -659,6 +730,15 @@ export default function HomeScreen() {
         active = false;
       };
     }, [retryKey, visibleMonth]),
+  );
+
+  const purchaseSearchIndex = useMemo(
+    () => buildPurchaseSearchIndex(monthlyExpenses),
+    [monthlyExpenses],
+  );
+  const purchaseSearchResults = useMemo(
+    () => searchPurchaseIndex(purchaseSearchIndex, searchQuery),
+    [purchaseSearchIndex, searchQuery],
   );
 
   const groups = useMemo(
@@ -696,7 +776,7 @@ export default function HomeScreen() {
         dateISO,
       )?.ratePerEur ?? null;
   }, [secondaryCurrency, secondaryRateCache, secondaryRateKey]);
-  const sections = useMemo(
+  const ordinarySections = useMemo(
     () => {
       if (!ANCHOR_DISPLAY) {
         return buildDaySections(groups, collapsedDays, 'RSD');
@@ -718,42 +798,59 @@ export default function HomeScreen() {
     },
     [collapsedDays, groups, homeCurrency, rateAt],
   );
+  const searchSections = useMemo<HomeDaySection[]>(
+    () =>
+      purchaseSearchResults.days.map((day) => {
+        const units = day.results.map(({ purchase }) => purchase);
+        return {
+          data: searchCollapsedDays.has(day.date) ? [] : units,
+          date: day.date,
+          // Day totals are deliberately hidden during search: the visible
+          // purchases are a subset of the day, while every purchase itself
+          // still carries its complete expenses and full display amount.
+          dayTotal: 0,
+          units,
+        };
+      }),
+    [purchaseSearchResults.days, searchCollapsedDays],
+  );
+  const sections = searchActive ? searchSections : ordinarySections;
   const monthTotals = useMemo(
     () => ({
-      rsd: expenses.reduce(
+      rsd: monthlyExpenses.reduce(
         (sum, expense) =>
           sum + amountForCurrency(expense, 'RSD'),
         0,
       ),
-      eur: expenses.reduce(
+      eur: monthlyExpenses.reduce(
         (sum, expense) => sum + amountForCurrency(expense, 'EUR'),
         0,
       ),
-      usd: expenses.reduce(
+      usd: monthlyExpenses.reduce(
         (sum, expense) => sum + amountForCurrency(expense, 'USD'),
         0,
       ),
     }),
-    [expenses],
+    [monthlyExpenses],
   );
   const anchorMonthTotal = useMemo(
     () =>
       ANCHOR_DISPLAY
-        ? aggregateDisplayAmounts(expenses, homeCurrency, rateAt)
+        ? aggregateDisplayAmounts(monthlyExpenses, homeCurrency, rateAt)
         : { cents: 0, unavailable: 0 },
-    [expenses, homeCurrency, rateAt],
+    [monthlyExpenses, homeCurrency, rateAt],
   );
   const secondaryMonthTotal = useMemo(
     () =>
       showSecondaryCurrency && secondaryCurrency
         ? aggregateDisplayAmounts(
-            expenses,
+            monthlyExpenses,
             secondaryCurrency,
             secondaryRateAt,
           ).cents
         : null,
     [
-      expenses,
+      monthlyExpenses,
       secondaryCurrency,
       secondaryRateAt,
       showSecondaryCurrency,
@@ -844,6 +941,34 @@ export default function HomeScreen() {
           </View>
         </View>
 
+        <View style={styles.searchGroup}>
+          <SearchField
+            accessibilityLabel={t('home.searchA11y')}
+            autoCapitalize="none"
+            autoCorrect={false}
+            autoFocus={false}
+            onChangeText={setSearchQuery}
+            placeholder={t('home.searchPlaceholder')}
+            trailingIcon={searchQuery.length > 0 ? 'x' : undefined}
+            value={searchQuery}
+            {...searchFieldTrailingAction}
+          />
+          {searchActive && datasetReady && !loading && !errorMessage ? (
+            <View style={styles.searchStatus}>
+              <Text style={styles.searchResultCount}>
+                {t('home.searchResultCount', {
+                  count: purchaseSearchResults.purchaseCount,
+                })}
+              </Text>
+              {needsAttentionOnly ? (
+                <Text style={styles.searchHint}>
+                  {t('home.searchAllExpensesHint')}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+        </View>
+
         {needsAttentionExpenses.length > 0 ? (
           <Pressable
             accessibilityRole="button"
@@ -890,6 +1015,7 @@ export default function HomeScreen() {
     ),
     [
       errorMessage,
+      datasetReady,
       anchorMonthTotal,
       anchorRatesLoading,
       homeCurrency,
@@ -899,7 +1025,10 @@ export default function HomeScreen() {
       monthTotals,
       needsAttentionExpenses.length,
       needsAttentionOnly,
+      purchaseSearchResults.purchaseCount,
       purchaseErrorMessage,
+      searchActive,
+      searchQuery,
       secondaryCurrency,
       secondaryMonthTotal,
       secondaryRatesPending,
@@ -912,23 +1041,66 @@ export default function HomeScreen() {
   );
 
   const listEmptyElement = useMemo(
-    () =>
-      !loading && !errorMessage && sections.length === 0 ? (
+    () => {
+      if (loading || errorMessage || !datasetReady) {
+        return null;
+      }
+
+      if (monthlyExpenses.length === 0) {
+        return (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyTitle}>{t('home.emptyTitle')}</Text>
+            <Text style={styles.emptyHint}>{t('home.emptySubtitle')}</Text>
+          </View>
+        );
+      }
+
+      if (searchActive && purchaseSearchResults.purchaseCount === 0) {
+        return (
+          <View style={styles.emptyState}>
+            <Text style={styles.emptyTitle}>
+              {t('home.searchEmptyTitle')}
+            </Text>
+            <Text style={styles.emptyHint}>
+              {t('home.searchEmptySubtitle')}
+            </Text>
+            <Button
+              label={t('home.clearSearch')}
+              onPress={() => setSearchQuery('')}
+              variant="surface"
+            />
+          </View>
+        );
+      }
+
+      return sections.length === 0 ? (
         <View style={styles.emptyState}>
           <Text style={styles.emptyTitle}>{t('home.emptyTitle')}</Text>
           <Text style={styles.emptyHint}>{t('home.emptySubtitle')}</Text>
         </View>
-      ) : null,
-    [errorMessage, loading, sections.length, styles, t],
+      ) : null;
+    },
+    [
+      datasetReady,
+      errorMessage,
+      loading,
+      monthlyExpenses.length,
+      purchaseSearchResults.purchaseCount,
+      searchActive,
+      sections.length,
+      styles,
+      t,
+    ],
   );
 
   const listSections = useMemo(
-    () => (loading || errorMessage ? [] : sections),
-    [errorMessage, loading, sections],
+    () => (loading || errorMessage || !datasetReady ? [] : sections),
+    [datasetReady, errorMessage, loading, sections],
   );
 
   function toggleDay(date: string) {
-    setCollapsedDays((current) => {
+    const setDays = searchActive ? setSearchCollapsedDays : setCollapsedDays;
+    setDays((current) => {
       const next = new Set(current);
       if (next.has(date)) {
         next.delete(date);
@@ -940,9 +1112,18 @@ export default function HomeScreen() {
   }
 
   function toggleUnit(unitKey: string) {
-    const willExpand = !expandedUnitKeys.has(unitKey);
+    const currentExpandedKeys = searchActive
+      ? searchExpandedUnitKeys
+      : expandedUnitKeys;
+    const setExpandedKeys = searchActive
+      ? setSearchExpandedUnitKeys
+      : setExpandedUnitKeys;
+    const setVisibleCounts = searchActive
+      ? setSearchUnitVisibleCounts
+      : setUnitVisibleCounts;
+    const willExpand = !currentExpandedKeys.has(unitKey);
 
-    setExpandedUnitKeys((current) => {
+    setExpandedKeys((current) => {
       const next = new Set(current);
       if (willExpand) {
         next.add(unitKey);
@@ -951,7 +1132,7 @@ export default function HomeScreen() {
       }
       return next;
     });
-    setUnitVisibleCounts((current) => {
+    setVisibleCounts((current) => {
       if (willExpand) {
         return { ...current, [unitKey]: expensePageSize };
       }
@@ -963,7 +1144,10 @@ export default function HomeScreen() {
   }
 
   function showMoreUnit(unitKey: string) {
-    setUnitVisibleCounts((current) => ({
+    const setVisibleCounts = searchActive
+      ? setSearchUnitVisibleCounts
+      : setUnitVisibleCounts;
+    setVisibleCounts((current) => ({
       ...current,
       [unitKey]: (current[unitKey] ?? expensePageSize) + expensePageSize,
     }));
@@ -1005,19 +1189,32 @@ export default function HomeScreen() {
       toast.success(t('toast.expenseDeleted'));
     }
 
+    const refreshMonth = visibleMonth;
+    const refreshRequestId = (expenseRequestRef.current += 1);
     try {
-      const refreshedExpenses = await listExpensesByMonth(visibleMonth);
-      setExpenses(refreshedExpenses);
-      if (deletionFailed) {
-        setPurchaseErrorMessage(t('home.deleteErrorPartial'));
+      const refreshedExpenses = await listExpensesByMonth(refreshMonth);
+      if (
+        refreshRequestId === expenseRequestRef.current &&
+        visibleMonthRef.current === refreshMonth
+      ) {
+        setExpenses(refreshedExpenses);
+        setLoadedMonth(refreshMonth);
+        if (deletionFailed) {
+          setPurchaseErrorMessage(t('home.deleteErrorPartial'));
+        }
       }
     } catch (error: unknown) {
       console.error('Unable to refresh expenses after deletion:', error);
-      setErrorMessage(
-        deletionFailed
-          ? t('home.deleteErrorBoth')
-          : t('home.deleteErrorRefresh'),
-      );
+      if (
+        refreshRequestId === expenseRequestRef.current &&
+        visibleMonthRef.current === refreshMonth
+      ) {
+        setErrorMessage(
+          deletionFailed
+            ? t('home.deleteErrorBoth')
+            : t('home.deleteErrorRefresh'),
+        );
+      }
     } finally {
       setDeletingPurchase(false);
       setPendingPurchaseDelete(null);
@@ -1026,7 +1223,17 @@ export default function HomeScreen() {
         next.delete(unitKey);
         return next;
       });
+      setSearchExpandedUnitKeys((current) => {
+        const next = new Set(current);
+        next.delete(unitKey);
+        return next;
+      });
       setUnitVisibleCounts((current) => {
+        const next = { ...current };
+        delete next[unitKey];
+        return next;
+      });
+      setSearchUnitVisibleCounts((current) => {
         const next = { ...current };
         delete next[unitKey];
         return next;
@@ -1044,7 +1251,15 @@ export default function HomeScreen() {
         ListEmptyComponent={listEmptyElement}
         ListHeaderComponent={listHeaderElement}
         renderItem={({ item: section }) => {
-          const collapsed = collapsedDays.has(section.date);
+          const collapsed = searchActive
+            ? searchCollapsedDays.has(section.date)
+            : collapsedDays.has(section.date);
+          const renderedExpandedUnitKeys = searchActive
+            ? searchExpandedUnitKeys
+            : expandedUnitKeys;
+          const renderedUnitVisibleCounts = searchActive
+            ? searchUnitVisibleCounts
+            : unitVisibleCounts;
 
           return (
             <View style={styles.dayCard}>
@@ -1060,7 +1275,7 @@ export default function HomeScreen() {
                 <Text numberOfLines={1} style={styles.dayTitle}>
                   {formatDayHeader(section.date, locale)}
                 </Text>
-                {anchorRatesLoading &&
+                {searchActive ? null : anchorRatesLoading &&
                 expensesNeedAnchorRate(
                   section.units.flatMap((unit) => unit.expenses),
                   homeCurrency,
@@ -1095,7 +1310,7 @@ export default function HomeScreen() {
                         <PurchaseRow
                           anchorRatesLoading={anchorRatesLoading}
                           displayCurrency={homeCurrency}
-                          expanded={expandedUnitKeys.has(unit.key)}
+                          expanded={renderedExpandedUnitKeys.has(unit.key)}
                           onDelete={() => requestPurchaseDelete(unit)}
                           onEdit={
                             receiptId !== null
@@ -1116,7 +1331,8 @@ export default function HomeScreen() {
                           rateAt={rateAt}
                           unit={unit}
                           visibleCount={
-                            unitVisibleCounts[unit.key] ?? expensePageSize
+                            renderedUnitVisibleCounts[unit.key] ??
+                            expensePageSize
                           }
                         />
                         {index < section.units.length - 1 ? (
@@ -1159,6 +1375,16 @@ export default function HomeScreen() {
       />
     </View>
   );
+}
+
+export default function HomeScreen() {
+  const { user } = useAuth();
+
+  if (!user) {
+    return <LoadingScreen />;
+  }
+
+  return <HomeScreenContent key={user.id} />;
 }
 
 const makeStyles = (c: Colors) => StyleSheet.create({
@@ -1340,6 +1566,22 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   },
   rowPressed: {
     backgroundColor: c.surface.default,
+  },
+  searchGroup: {
+    gap: theme.scale.space[1],
+    width: '100%',
+  },
+  searchHint: {
+    ...theme.type.captionDefault,
+    color: c.text.secondary,
+  },
+  searchResultCount: {
+    ...theme.type.captionDefault,
+    color: c.text.primary,
+  },
+  searchStatus: {
+    gap: theme.scale.space[1],
+    paddingHorizontal: theme.scale.space[1],
   },
   screen: {
     backgroundColor: c.bg.base,

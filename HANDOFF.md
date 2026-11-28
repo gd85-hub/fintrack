@@ -1,42 +1,42 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-11-28 · автор витка: Codex · задача: SEARCH-01B_
+_Обновлено: 2026-11-28 · автор витка: Codex · задача: SEARCH-01C_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-SEARCH-01A и SEARCH-01B дают чистое локальное matching-ядро и Home-compatible purchase-level result model. Пользовательского поиска на Home ещё нет: родитель SEARCH-01 остаётся `In progress`, SEARCH-01C…01E открыты. Принятые DUP-01…DUP-02B.3 сохранены; REPORTS-02.3 всё ещё ждёт ручной browser/OS-проверки после отдельного Web deploy.
+SEARCH-01A–01C дают чистое matching-ядро, purchase-level result model и пользовательский локальный поиск на Home по выбранному месяцу. Родитель SEARCH-01 остаётся `In progress`: SEARCH-01D (показ совпавших позиций) и SEARCH-01E (итоговый accessibility/performance audit Web/Android) открыты. Принятые DUP-01…DUP-02B.3 сохранены; REPORTS-02.3 всё ещё ждёт ручной browser/OS-проверки после отдельного Web deploy.
 
 ## Только что сделано
 
-- Home grouping без изменения алгоритма вынесен в `lib/homePurchaseGrouping.ts`: `groupExpensesByDate()` сохраняет порядок локальных дат из входа, `buildPurchaseUnits()` сохраняет receipt/manual units, ключи `receipt:<id>` / `expense:<id>`, порядок и исходные Expense references. Home продолжает использовать эти же helpers.
-- `lib/purchaseSearch.ts`: `buildPurchaseSearchIndex()` один раз строит SEARCH-01A index и purchase/day structure; `searchPurchaseIndex()` выполняет query и возвращает ordered days, полные покупки, `matchingExpenses`, `purchaseCount` и `matchingExpenseCount`.
-- `assemblePurchaseSearchResults()` отделяет result assembly от match provider: будущий lexical/semantic provider может передать persisted expense IDs, не меняя purchase identity, day grouping, totals или edit/delete keys.
-- `purchase.expenses` всегда остаётся полным составом загруженной покупки; matching subtotal никогда не заменяет purchase total. Match выполняется до визуального collapse, AND-токены не объединяются между позициями чека, пустые дни исключаются.
-- Добавлен dedicated suite на empty/no-match/punctuation, receipt/manual grouping, ordering/identity, no-cross-item AND, full-vs-matching totals, honest-null FX/custom currency, trusted labels, future-provider assembly, отсутствие мутаций, consecutive queries и 5,000 synthetic rows.
-- Проверки зелёные: targeted search/Home suites 56/56, `npm run typecheck`, полный `npm run test:ci` — 58 suites / 1100 tests.
+- Home переиспользует DS `SearchField`, `buildPurchaseSearchIndex()` и `searchPurchaseIndex()`; индекс строится по полному успешно загруженному месяцу, а query evaluation не вызывает повторную загрузку трат или query-dependent FX requests.
+- Результаты остаются полными Home purchase units с исходными total/edit/delete identity и хронологической группировкой. Показываются число покупок и отдельное no-results состояние; day totals во время поиска скрыты.
+- Поиск временно обходит Needs review, но не меняет его выбор. Обычные и поисковые collapse/expansion/count states разделены, поэтому очистка запроса восстанавливает прежнюю ленту.
+- Query переживает смену месяца, вход в редактор и focus refresh. Account-keyed Home boundary сбрасывает query/index/data между аккаунтами; request guards не позволяют старому month/post-delete response заменить новый dataset.
+- Primary/secondary monthly totals и наборы нужных FX dates вычисляются по полному месяцу независимо от query. Непереводимые строки не превращаются в нули.
+- Добавлены RU/EN строки и 14 Home integration tests на фильтрацию, полную покупку/сумму, Needs review, состояния списка, month/account lifecycle, edit/delete refresh, stale responses и стабильность controlled input.
+- Проверки зелёные: targeted search/Home suites — 6 suites / 112 tests, `npm run typecheck`, полный `npm run test:ci` — 59 suites / 1114 tests.
 
 ## Состояние origin/main
 
-Стартовый baseline: `570d904a7fbb5c9b36c5f3cf14e49254e7d41103` (SEARCH-01A). SEARCH-01B готовится одним коммитом `feat(search): add purchase-level expense search results`; schema, data, UI и deploy не затронуты.
+Baseline: `019aba3331ae9d863fbb2824bb1da85eb0228c48` (SEARCH-01B). SEARCH-01C готовится одним коммитом `feat(search): integrate local expense search into Home`; schema, API, dependencies и deploy не затронуты.
 
 ## Следующий шаг
 
-SEARCH-01C: подключить постоянный DS `SearchField` на Home и inline-фильтрацию уже загруженного полного месяца через подготовленный purchase index, не меняя financial summary и не смешивая поиск с обычным Needs review filter.
+SEARCH-01D: показать внутри найденной полной покупки совпавшие persisted позиции, не меняя полный состав, итог, identity и действия покупки.
 
 ## Открытые решения и риски
 
-- User-facing search пока отсутствует. Result model работает только по переданному уже загруженному dataset; all-history retrieval остаётся SEARCH-02.
-- Full purchase означает все persisted Expense rows этой покупки в переданном dataset, не отсутствующие/исключённые fiscal items.
-- `matchingExpenseCount` считает persisted rows, не визуально collapsed позиции и не physical quantity.
-- SEARCH-03 (multilingual/semantic) остаётся отдельной инициативой: model/provider, privacy, cost и quality evaluation требуют product approval. Текущий assembly API готов принять независимые match IDs без speculative provider framework.
-- Amount/currency search и advanced filters вынесены в SEARCH-04/05. BUG-5 category provenance отдельно не исправлялся; trusted aliases по-прежнему обязан безопасно подготовить caller.
+- Поиск ограничен успешно загруженным выбранным месяцем; all-history retrieval остаётся SEARCH-02.
+- SEARCH-01C использует существующую full-purchase presentation: совпавшие позиции отдельно не подсвечиваются и не показываются до SEARCH-01D.
+- Безопасные локализованные category aliases не добавлены: текущая text-based provenance не позволяет отличить seeded label от пользовательского совпадения без исправления BUG-5. Оригинальные названия продолжают искаться.
+- Amount/currency search, advanced filters и semantic/multilingual providers остаются SEARCH-04/05/03.
 - Merge в `main` не означает Web/Android deploy; REPORTS-02.3 manual verification остаётся актуальной.
 
 ## Не трогать
 
-- В SEARCH-01C не фильтровать `purchase.expenses` до `matchingExpenses`: total, edit/delete и expansion должны работать с полной покупкой.
-- Не объединять query tokens между разными Expense rows одного receipt; matching всегда остаётся record-level до purchase assembly.
-- Не дублировать Home grouping и не возвращать grouping обратно в screen; shared helpers — единый источник поведения.
+- Не фильтровать `purchase.expenses` до `matchingExpenses`: total, edit/delete и expansion работают с полной покупкой.
+- Не давать query/Needs review управлять monthly totals или full-month FX dependencies; поиск — только presentation filter.
+- Не смешивать обычные и поисковые collapse/expansion states и не переносить query/data через account boundary.
 - Не переводить user content по текстовому совпадению, не добавлять global cache, network-per-keystroke, ranking, amount search, semantic dependencies или schema changes без отдельной задачи.
 - Сохранять DUP account/session/write guards и Web PDF lazy boundary; не включать `.env`, `supabase/.temp/*` и временные артефакты в коммиты.

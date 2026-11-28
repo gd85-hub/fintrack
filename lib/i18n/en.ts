@@ -144,6 +144,18 @@ export const en = {
     retry: 'Retry',
     emptyTitle: 'No expenses this month',
     emptySubtitle: 'Tap + to add your first expense',
+    searchPlaceholder: 'Search expenses',
+    searchA11y: 'Search expenses',
+    clearSearch: 'Clear search',
+    clearSearchA11y: 'Clear expense search',
+    searchEmptyTitle: 'No results found',
+    searchEmptySubtitle: 'Try a different keyword or month.',
+    searchAllExpensesHint:
+      'Search includes all expenses, not only Needs review.',
+    searchResultCount: {
+      one: '{{count}} purchase found',
+      other: '{{count}} purchases found',
+    },
     receiptItems: 'Receipt items',
     editPurchase: 'Edit purchase',
     editPurchaseA11y: 'Edit entire purchase',
