@@ -300,6 +300,12 @@ function rowPlaces(renderer: ReactTestRenderer): string[] {
   return listRows(renderer).map((row) => String(row.props.place));
 }
 
+function miniRowDescriptions(renderer: ReactTestRenderer): string[] {
+  return renderer.root
+    .findAllByType(ExpenseMiniRow)
+    .map((row) => String(row.props.description));
+}
+
 function hasText(renderer: ReactTestRenderer, value: string): boolean {
   return renderer.root.findAll(
     (node) => node.type === Text && node.props.children === value,
@@ -430,9 +436,13 @@ describe('Home local expense search', () => {
     typeQuery(renderer, 'milk');
 
     expect(rowPlaces(renderer)).toEqual(['Lidl']);
+    // The header keeps the complete purchase amount; the category shows the
+    // matching count relative to the full recorded purchase size.
     expect(listRows(renderer)[0]?.props.amount).toBe('3,50 EUR');
-    expect(listRows(renderer)[0]?.props.category).toBe('home.itemCount');
+    expect(listRows(renderer)[0]?.props.category).toBe('home.searchMatchCount');
     expect(hasText(renderer, 'home.searchResultCount')).toBe(true);
+    // The matching position is visible immediately, without expanding the row.
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(1);
 
     await unmount(renderer);
   });
@@ -567,8 +577,10 @@ describe('Home local expense search', () => {
     expect(listRows(renderer)).toHaveLength(0);
 
     typeQuery(renderer, 'milk');
+    // Search shows the matching position by default (independent of the ordinary
+    // expansion state above): one match, not the two ordinary collapsed items.
     expect(listRows(renderer)).toHaveLength(1);
-    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(0);
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(1);
 
     act(() => {
       searchField(renderer).props.onTrailingIconPress();
@@ -1101,16 +1113,232 @@ describe('Home local expense search', () => {
       renderer.update(<HomeScreen />);
     });
     mockToastSuccess.mockClear();
+    const loadsAfterSwitch = mockListExpensesByMonth.mock.calls.length;
 
-    // The old deletion finally completes: no toast, and the new instance's data
-    // is untouched by the obsolete refresh.
+    // The old deletion finally completes: no toast, no new refresh read started by
+    // the unmounted instance, and the new instance's data is untouched.
     await act(async () => {
       firstDelete.resolve();
     });
 
     expect(mockToastSuccess).not.toHaveBeenCalled();
+    expect(mockListExpensesByMonth).toHaveBeenCalledTimes(loadsAfterSwitch);
     expect(rowPlaces(renderer)).toEqual(['Second account']);
     expect(rowPlaces(renderer)).not.toContain('Lidl');
+
+    await unmount(renderer);
+  });
+
+  test('a matching product is visible by default and the full purchase expands on demand', async () => {
+    const rows = [
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        originalAmountCents: 150,
+        amountEurCents: 150,
+      }),
+      expense('oatmilk', {
+        description: 'Oat milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        originalAmountCents: 250,
+        amountEurCents: 250,
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        originalAmountCents: 400,
+        amountEurCents: 400,
+      }),
+      expense('eggs', {
+        description: 'Eggs',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        originalAmountCents: 300,
+        amountEurCents: 300,
+      }),
+      expense('cheese', {
+        description: 'Cheese',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        originalAmountCents: 400,
+        amountEurCents: 400,
+      }),
+    ];
+    const renderer = await renderHome(rows);
+    typeQuery(renderer, 'milk');
+
+    // Full purchase amount and a matching count relative to the full size.
+    expect(listRows(renderer)[0]?.props.amount).toBe('15,00 EUR');
+    expect(listRows(renderer)[0]?.props.category).toBe('home.searchMatchCount');
+    // Both matching positions visible by default; nonmatching hidden.
+    expect(miniRowDescriptions(renderer).sort()).toEqual(['Milk', 'Oat milk']);
+
+    // Show all reveals the complete purchase; the amount stays the full amount.
+    act(() => {
+      purchaseAction(renderer, 'home.searchShowAll')?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer).sort()).toEqual([
+      'Bread',
+      'Cheese',
+      'Eggs',
+      'Milk',
+      'Oat milk',
+    ]);
+    expect(listRows(renderer)[0]?.props.amount).toBe('15,00 EUR');
+
+    // Show matching items restores the matching subset.
+    act(() => {
+      purchaseAction(renderer, 'home.searchShowMatching')?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer).sort()).toEqual(['Milk', 'Oat milk']);
+
+    await unmount(renderer);
+  });
+
+  test('an all-matching purchase has no subset toggle but keeps its actions', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('milk2', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    typeQuery(renderer, 'milk');
+
+    // Every recorded expense matches: ordinary item count, no redundant toggle.
+    expect(listRows(renderer)[0]?.props.category).toBe('home.itemCount');
+    expect(purchaseAction(renderer, 'home.searchShowAll')).toBeUndefined();
+    expect(purchaseAction(renderer, 'home.searchShowMatching')).toBeUndefined();
+
+    // Edit and delete remain reachable through the existing detail expansion.
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    expect(purchaseAction(renderer, 'home.editPurchase')).toBeDefined();
+    expect(purchaseAction(renderer, 'home.deletePurchase')).toBeDefined();
+
+    await unmount(renderer);
+  });
+
+  test('a manual single expense keeps its actions without a subset toggle', async () => {
+    const renderer = await renderHome([
+      expense('solo', { description: 'Solo', merchantName: 'Solo shop' }),
+    ]);
+    typeQuery(renderer, 'solo');
+
+    expect(listRows(renderer)).toHaveLength(1);
+    expect(miniRowDescriptions(renderer)).toEqual(['Solo']);
+    expect(purchaseAction(renderer, 'home.searchShowAll')).toBeUndefined();
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    expect(purchaseAction(renderer, 'home.editPurchase')).toBeDefined();
+    expect(purchaseAction(renderer, 'home.deletePurchase')).toBeDefined();
+
+    await unmount(renderer);
+  });
+
+  test('visually identical matching records stay separate and open their own expense', async () => {
+    const renderer = await renderHome([
+      expense('a1', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('a2', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('b1', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    typeQuery(renderer, 'milk');
+
+    // Two identical-looking records are shown individually (not collapsed), and
+    // the count reflects persisted records (2 of 3), not one visual group.
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(2);
+    expect(listRows(renderer)[0]?.props.category).toBe('home.searchMatchCount');
+
+    // Tapping the first matching item opens exactly its own Expense id.
+    const items = renderer.root.findAll(
+      (node) =>
+        typeof node.props.onPress === 'function' &&
+        node.findAllByType(ExpenseMiniRow).length === 1,
+    );
+    act(() => {
+      items[0]?.props.onPress();
+    });
+    expect(mockPush).toHaveBeenCalledWith('/(app)/expense/a1');
+
+    await unmount(renderer);
+  });
+
+  test('a large matching purchase paginates the matching subset', async () => {
+    const rows = Array.from({ length: 25 }, (_, index) =>
+      expense(`m${index}`, {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    );
+    rows.push(
+      ...Array.from({ length: 5 }, (_, index) =>
+        expense(`b${index}`, {
+          description: 'Bread',
+          merchantName: 'Lidl',
+          receiptId: 'receipt-a',
+        }),
+      ),
+    );
+    const renderer = await renderHome(rows);
+    typeQuery(renderer, 'milk');
+
+    // 25 matching records, paginated to the first page by default.
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(10);
+    act(() => {
+      purchaseAction(renderer, 'home.showMore')?.props.onPress();
+    });
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(20);
+
+    await unmount(renderer);
+  });
+
+  test('changing the query resets expansion and shows the new matching subset', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    typeQuery(renderer, 'milk');
+    act(() => {
+      purchaseAction(renderer, 'home.searchShowAll')?.props.onPress();
+    });
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(2);
+
+    // A new query drops the stale full-purchase expansion and shows matches only.
+    typeQuery(renderer, 'bread');
+    expect(miniRowDescriptions(renderer)).toEqual(['Bread']);
+    expect(purchaseAction(renderer, 'home.searchShowAll')).toBeDefined();
 
     await unmount(renderer);
   });

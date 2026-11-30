@@ -161,6 +161,10 @@ export const en = {
     editPurchaseA11y: 'Edit entire purchase',
     deletePurchase: 'Delete purchase',
     openItemA11y: 'Open item {{name}}',
+    openMatchingItemA11y: 'Open matching item {{name}}',
+    searchMatchCount: '{{matched}} of {{total}} items match',
+    searchShowAll: 'Show all {{count}} items',
+    searchShowMatching: 'Show matching items',
     showMore: 'Show {{count}} more',
     deleteErrorPartial:
       "Couldn't fully delete the purchase. The list has been updated.",

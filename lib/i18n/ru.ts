@@ -162,6 +162,10 @@ export const ru = {
     editPurchaseA11y: 'Редактировать всю покупку',
     deletePurchase: 'Удалить покупку',
     openItemA11y: 'Открыть позицию {{name}}',
+    openMatchingItemA11y: 'Открыть совпавшую позицию {{name}}',
+    searchMatchCount: 'Совпадений: {{matched}} из {{total}}',
+    searchShowAll: 'Показать все позиции ({{count}})',
+    searchShowMatching: 'Показать совпадения',
     showMore: 'Показать ещё {{count}}',
     deleteErrorPartial:
       'Не удалось удалить покупку полностью. Список обновлён.',

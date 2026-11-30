@@ -233,12 +233,14 @@ type PurchaseRowProps = {
   anchorRatesLoading: boolean;
   displayCurrency: string;
   expanded: boolean;
+  matchingExpenses?: readonly Expense[];
   onDelete?: () => void;
   onEdit?: () => void;
   onOpenExpense: (expenseId: string) => void;
   onShowMore?: () => void;
   onToggle?: () => void;
   rateAt: RateLookup;
+  searchMode?: boolean;
   unit: PurchaseUnit;
   visibleCount: number;
 };
@@ -247,12 +249,14 @@ function PurchaseRow({
   anchorRatesLoading,
   displayCurrency,
   expanded,
+  matchingExpenses,
   onDelete,
   onEdit,
   onOpenExpense,
   onShowMore,
   onToggle,
   rateAt,
+  searchMode = false,
   unit,
   visibleCount,
 }: PurchaseRowProps) {
@@ -271,14 +275,43 @@ function PurchaseRow({
     unit.expenses.length,
   ).expandable;
   const rowExpanded = expandable && expanded;
-  const positionLabel = t('home.itemCount', { count: unit.expenses.length });
-  const collapsedItems = collapseIdenticalPurchaseItems(unit.expenses);
-  const visibleItems = collapsedItems.slice(0, visibleCount);
-  const remaining = collapsedItems.length - visibleItems.length;
   const amountNeedsAnchorRate = expensesNeedAnchorRate(
     unit.expenses,
     displayCurrency,
   );
+  const totalCount = unit.expenses.length;
+
+  // Matching persisted records, kept separate from the complete purchase. The id
+  // set is used only to show/mark which records matched, never to narrow the
+  // purchase, its amount or its destructive actions.
+  const matching = useMemo(() => matchingExpenses ?? [], [matchingExpenses]);
+  const matchingIds = useMemo(
+    () => new Set(matching.map((expense) => expense.id)),
+    [matching],
+  );
+  const allMatch = searchMode && matching.length >= totalCount;
+
+  // Ordinary mode groups visually identical items; search mode shows individual
+  // persisted records so matching and nonmatching identical records are never
+  // merged and each row keeps its exact Expense id.
+  const collapsedItems = collapseIdenticalPurchaseItems(unit.expenses);
+  const visibleItems = collapsedItems.slice(0, visibleCount);
+  const remaining = collapsedItems.length - visibleItems.length;
+
+  // The default search view shows matching positions; the complete purchase is
+  // revealed when the row is expanded. Pagination applies to either subset.
+  const searchShownExpenses = expanded ? unit.expenses : matching;
+  const searchVisibleExpenses = searchShownExpenses.slice(0, visibleCount);
+  const searchRemaining =
+    searchShownExpenses.length - searchVisibleExpenses.length;
+
+  const positionLabel =
+    searchMode && !allMatch
+      ? t('home.searchMatchCount', {
+          matched: matching.length,
+          total: totalCount,
+        })
+      : t('home.itemCount', { count: totalCount });
 
   if (!firstExpense) {
     return null;
@@ -290,6 +323,89 @@ function PurchaseRow({
       return;
     }
     onOpenExpense(firstExpense.id);
+  };
+
+  const purchaseActionsBlock =
+    onEdit && onDelete ? (
+      <View style={styles.purchaseActions}>
+        <Text style={styles.purchaseDetailsTitle}>
+          {t('home.receiptItems')}
+        </Text>
+        <View style={styles.purchaseActionButtons}>
+          <Pressable
+            accessibilityLabel={t('home.editPurchaseA11y')}
+            accessibilityRole="button"
+            onPress={onEdit}
+            style={({ pressed }) => [
+              styles.editPurchaseButton,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.editPurchaseText}>
+              {t('home.editPurchase')}
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityLabel={t('home.deletePurchaseA11y', {
+              count: unit.expenses.length,
+            })}
+            accessibilityRole="button"
+            onPress={onDelete}
+            style={({ pressed }) => [
+              styles.deletePurchaseButton,
+              pressed && styles.pressed,
+            ]}
+          >
+            <Text style={styles.deletePurchaseText}>
+              {t('home.deletePurchase')}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    ) : null;
+
+  const renderSearchItem = (expense: Expense) => {
+    const matched = matchingIds.has(expense.id);
+    const itemAmount = ANCHOR_DISPLAY
+      ? anchorPurchaseDisplayAmount([expense], displayCurrency, rateAt)
+      : purchaseDisplayAmount([expense], 'RSD');
+    const itemDisplayName =
+      expense.description.trim() || expense.categoryName.trim();
+
+    return (
+      <Pressable
+        accessibilityLabel={t(
+          matched ? 'home.openMatchingItemA11y' : 'home.openItemA11y',
+          { name: itemDisplayName },
+        )}
+        accessibilityRole="button"
+        key={expense.id}
+        onPress={() => onOpenExpense(expense.id)}
+        style={({ pressed }) => [
+          styles.purchaseItem,
+          !matched && styles.searchUnmatchedItem,
+          pressed && styles.rowPressed,
+        ]}
+      >
+        <ExpenseMiniRow
+          amountCents={itemAmount.amountCents}
+          amountLoading={
+            anchorRatesLoading &&
+            expensesNeedAnchorRate([expense], displayCurrency)
+          }
+          categoryLabel={`${expense.categoryEmoji} ${localizeCategoryName(expense.categoryName, t)}`.trim()}
+          currency={itemAmount.currency}
+          date={expense.occurredOn}
+          description={itemDisplayName}
+          merchantName={null}
+          rawName={
+            expense.rawName?.trim() === itemDisplayName
+              ? null
+              : expense.rawName
+          }
+        />
+      </Pressable>
+    );
   };
 
   return (
@@ -304,45 +420,58 @@ function PurchaseRow({
         showChevron={true}
       />
 
-      {rowExpanded ? (
+      {searchMode ? (
         <View style={styles.purchaseDetails}>
-          <View style={styles.purchaseActions}>
-            <Text style={styles.purchaseDetailsTitle}>
-              {t('home.receiptItems')}
-            </Text>
-            {onEdit && onDelete ? (
-              <View style={styles.purchaseActionButtons}>
-                <Pressable
-                  accessibilityLabel={t('home.editPurchaseA11y')}
-                  accessibilityRole="button"
-                  onPress={onEdit}
-                  style={({ pressed }) => [
-                    styles.editPurchaseButton,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.editPurchaseText}>
-                    {t('home.editPurchase')}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityLabel={t('home.deletePurchaseA11y', {
-                    count: unit.expenses.length,
-                  })}
-                  accessibilityRole="button"
-                  onPress={onDelete}
-                  style={({ pressed }) => [
-                    styles.deletePurchaseButton,
-                    pressed && styles.pressed,
-                  ]}
-                >
-                  <Text style={styles.deletePurchaseText}>
-                    {t('home.deletePurchase')}
-                  </Text>
-                </Pressable>
-              </View>
-            ) : null}
-          </View>
+          {rowExpanded ? purchaseActionsBlock : null}
+
+          {searchVisibleExpenses.map((expense) => renderSearchItem(expense))}
+
+          {searchRemaining > 0 && onShowMore ? (
+            <Pressable
+              accessibilityLabel={t('home.showMoreItemsA11y', {
+                count: Math.min(expensePageSize, searchRemaining),
+              })}
+              accessibilityRole="button"
+              onPress={onShowMore}
+              style={({ pressed }) => [
+                styles.showMoreButton,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.showMoreText}>
+                {t('home.showMore', {
+                  count: Math.min(expensePageSize, searchRemaining),
+                })}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {!allMatch ? (
+            <Pressable
+              accessibilityLabel={
+                expanded
+                  ? t('home.searchShowMatching')
+                  : t('home.searchShowAll', { count: totalCount })
+              }
+              accessibilityRole="button"
+              accessibilityState={{ expanded }}
+              onPress={onToggle}
+              style={({ pressed }) => [
+                styles.showMoreButton,
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={styles.showMoreText}>
+                {expanded
+                  ? t('home.searchShowMatching')
+                  : t('home.searchShowAll', { count: totalCount })}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : rowExpanded ? (
+        <View style={styles.purchaseDetails}>
+          {purchaseActionsBlock}
 
           {visibleItems.map((item) => {
             const expense = item.firstExpense;
@@ -514,12 +643,14 @@ function HomeScreenContent() {
   // deletion of the same purchase before React re-renders the dialog.
   const deleteInFlightRef = useRef(false);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    // Setup restores the flag so an effect replay can never permanently disable
+    // request ownership; cleanup marks the instance gone on unmount.
+    mountedRef.current = true;
+    return () => {
       mountedRef.current = false;
-    },
-    [],
-  );
+    };
+  }, []);
 
   const searchActive = searchQuery.trim().length > 0;
   const datasetReady = loadedMonth === visibleMonth;
@@ -554,6 +685,13 @@ function HomeScreenContent() {
       setSearchUnitVisibleCounts({});
     }
   }, [searchActive]);
+
+  useEffect(() => {
+    // A new or changed query shows matching positions by default, dropping any
+    // stale full-purchase expansion or pagination from the previous query.
+    setSearchExpandedUnitKeys(new Set());
+    setSearchUnitVisibleCounts({});
+  }, [searchQuery]);
 
   const monthlyExpenses = useMemo(
     () => (loadedMonth === visibleMonth ? expenses : []),
@@ -766,6 +904,18 @@ function HomeScreenContent() {
     () => searchPurchaseIndex(purchaseSearchIndex, searchQuery),
     [purchaseSearchIndex, searchQuery],
   );
+  // Matching persisted records per purchase, kept separate from the complete
+  // purchase so rows can show matches by default without narrowing unit.expenses
+  // or re-running the search engine per row.
+  const searchMatchesByKey = useMemo(() => {
+    const matches = new Map<string, Expense[]>();
+    for (const day of purchaseSearchResults.days) {
+      for (const result of day.results) {
+        matches.set(result.purchase.key, [...result.matchingExpenses]);
+      }
+    }
+    return matches;
+  }, [purchaseSearchResults.days]);
 
   const groups = useMemo(
     () => groupExpensesByDate(visibleExpenses),
@@ -1222,16 +1372,19 @@ function HomeScreenContent() {
       // Refresh the month the user is on NOW — not the one captured before the
       // deletion awaited — through the shared loader, so the winning request
       // settles loading/error consistently and an obsolete deletion completion
-      // cannot supersede a newer month's request.
-      await loadExpenses(visibleMonthRef.current, {
-        showLoading: false,
-        failMessage: deletionFailed
-          ? t('home.deleteErrorBoth')
-          : t('home.deleteErrorRefresh'),
-        onApplied: deletionFailed
-          ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
-          : undefined,
-      });
+      // cannot supersede a newer month's request. If this screen unmounted during
+      // the deletion (e.g. an account change), do not start a new read at all.
+      if (mountedRef.current) {
+        await loadExpenses(visibleMonthRef.current, {
+          showLoading: false,
+          failMessage: deletionFailed
+            ? t('home.deleteErrorBoth')
+            : t('home.deleteErrorRefresh'),
+          onApplied: deletionFailed
+            ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
+            : undefined,
+        });
+      }
     } finally {
       deleteInFlightRef.current = false;
       if (mountedRef.current) {
@@ -1331,6 +1484,12 @@ function HomeScreenContent() {
                           anchorRatesLoading={anchorRatesLoading}
                           displayCurrency={homeCurrency}
                           expanded={renderedExpandedUnitKeys.has(unit.key)}
+                          matchingExpenses={
+                            searchActive
+                              ? searchMatchesByKey.get(unit.key) ?? []
+                              : undefined
+                          }
+                          searchMode={searchActive}
                           onDelete={() => requestPurchaseDelete(unit)}
                           onEdit={
                             receiptId !== null
@@ -1575,6 +1734,9 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   purchaseItem: {
     borderBottomColor: c.border.default,
     borderBottomWidth: theme.sizes.border,
+  },
+  searchUnmatchedItem: {
+    opacity: theme.opacity.disabled,
   },
   purchaseRowSeparator: {
     backgroundColor: c.separatorInset,
