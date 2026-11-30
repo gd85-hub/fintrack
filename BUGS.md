@@ -28,6 +28,17 @@ Each open bug records severity, affected area, code evidence, reproduction, and 
 - **Reproduce:** create a custom category named `Продукты` (slug NULL) → switch to English → surfaces using `localizeCategoryName` show “Groceries”.
 - **Direction:** pass stable category provenance/slug into the display layer and translate only seeded personal copies with known slugs; keep slug-NULL user content raw. Groups need equivalent provenance/context rather than blind text matching.
 
+### BUG-15 · 🔴 A receipt split across two dates mis-behaves in the ordinary feed
+
+- **Severity:** medium (data integrity / UX on an edge case)
+- **Area:** Home ordinary feed (`app/(app)/index.tsx`), purchase grouping (`lib/homePurchaseGrouping.ts`)
+- **Discovered:** SEARCH-01E audit (finding B). The search view was corrected within scope; the ordinary feed carries the same latent edge case and is tracked here rather than silently expanded.
+- **Evidence:** a receipt's lines can be edited to different `occurred_on` dates. `groupExpensesByDate()` groups by local date and `buildPurchaseUnits()` groups receipts within each day, so one `receiptId` produces **two** purchase units — one per day — both with the same `key = receipt:<id>`. Two consequences in the ordinary (non-search) feed:
+  1. **Shared expansion:** ordinary `expandedUnitKeys`/`unitVisibleCounts` are keyed by `unit.key`, so expanding the receipt in one day-card expands it in the other too (both day-cards share the key).
+  2. **Delete removes the shared receipt:** `requestPurchaseDelete` captures only that day's `expenseIds` but passes `receiptId`, and `handlePurchaseDelete` calls `deleteReceipt(receiptId)`. Deleting the day-one slice deletes the receipt that still backs the day-two expenses. The outcome depends on the live FK behavior (orphaned `receipt_id`, a silently nulled link, or a partially failed delete) — none of which is intended.
+- **Reproduce:** add a multi-line receipt, edit one line's date to another day, open Home → the receipt appears under two days; expand one (both expand); delete one (the other day's expenses lose their receipt).
+- **Direction (proposed scope, separate task):** give the ordinary feed day-qualified presentation keys (as SEARCH-01E did for search), and make complete-purchase deletion receipt-aware — only drop the receipt when the last date-group of that receipt is being removed, or delete every expense of the receipt across all its dates as one purchase. Decide the product rule first (is a split receipt one purchase or several?), then add regression fixtures with a receipt spanning two dates.
+
 ---
 
 ## Requires manual or environment verification

@@ -1342,4 +1342,160 @@ describe('Home local expense search', () => {
 
     await unmount(renderer);
   });
+
+  test('a whitespace-only query keeps the ordinary feed without search chrome', async () => {
+    const renderer = await renderHome([
+      expense('Milk', { merchantName: 'Lidl' }),
+      expense('Bread', { merchantName: 'Maxi' }),
+    ]);
+
+    typeQuery(renderer, '   ');
+
+    expect(rowPlaces(renderer)).toEqual(['Lidl', 'Maxi']);
+    expect(hasText(renderer, 'home.searchResultCount')).toBe(false);
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(0);
+
+    await unmount(renderer);
+  });
+
+  test('changing the query re-reveals purchases inside a previously collapsed search day', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        occurredOn: '2026-11-20',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Maxi',
+        occurredOn: '2026-11-20',
+      }),
+    ]);
+
+    typeQuery(renderer, 'milk');
+    expect(rowPlaces(renderer)).toEqual(['Lidl']);
+
+    // Collapse the search day: the matching purchase is hidden.
+    act(() => {
+      dayToggle(renderer)?.props.onPress();
+    });
+    expect(listRows(renderer)).toHaveLength(0);
+
+    // A different query must surface its matches, not stay hidden behind the day
+    // collapse left over from the previous query.
+    typeQuery(renderer, 'bread');
+    expect(rowPlaces(renderer)).toEqual(['Maxi']);
+
+    await unmount(renderer);
+  });
+
+  test('a receipt split across two dates keeps each day scoped to its own matches', async () => {
+    const renderer = await renderHome([
+      expense('m20', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('b20', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('m21', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+      expense('c21', {
+        description: 'Cheese',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+    ]);
+
+    typeQuery(renderer, 'milk');
+
+    // Two day groups share one receipt key, yet each renders its own row and only
+    // its own day's matching record — never the other day's.
+    expect(listRows(renderer)).toHaveLength(2);
+    const matchDates = renderer.root
+      .findAllByType(ExpenseMiniRow)
+      .map((row) => String(row.props.date))
+      .sort();
+    expect(matchDates).toEqual(['2026-11-20', '2026-11-21']);
+
+    // Each matching item opens exactly its own day's Expense id.
+    const items = () =>
+      renderer.root.findAll(
+        (node) =>
+          typeof node.props.onPress === 'function' &&
+          node.findAllByType(ExpenseMiniRow).length === 1,
+      );
+    act(() => {
+      items()[0]?.props.onPress();
+    });
+    expect(mockPush).toHaveBeenCalledWith('/(app)/expense/m20');
+    mockPush.mockClear();
+    act(() => {
+      items()[1]?.props.onPress();
+    });
+    expect(mockPush).toHaveBeenCalledWith('/(app)/expense/m21');
+
+    // Expanding the first day's purchase must not expand the second day's row:
+    // day one reveals its two items, day two still shows only its single match.
+    act(() => {
+      purchaseAction(renderer, 'home.searchShowAll')?.props.onPress();
+    });
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(3);
+
+    await unmount(renderer);
+  });
+
+  test('search result headers expose matching count and expansion state', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+
+    typeQuery(renderer, 'milk');
+    const header = listRows(renderer)[0];
+    // The count label is carried into the accessible name; the row starts
+    // collapsed (matches only).
+    expect(header?.props.accessibilityExtra).toBe('home.searchMatchCount');
+    expect(header?.props.expanded).toBe(false);
+
+    act(() => {
+      purchaseAction(renderer, 'home.searchShowAll')?.props.onPress();
+    });
+    expect(listRows(renderer)[0]?.props.expanded).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('an all-matching single expense header reports no expansion state', async () => {
+    const renderer = await renderHome([
+      expense('solo', { description: 'Solo', merchantName: 'Solo shop' }),
+    ]);
+
+    typeQuery(renderer, 'solo');
+    const header = listRows(renderer)[0];
+    // Every recorded item matches and there is nothing to expand, so no
+    // expanded/collapsed state is announced.
+    expect(header?.props.accessibilityExtra).toBe('home.itemCount');
+    expect(header?.props.expanded).toBeUndefined();
+
+    await unmount(renderer);
+  });
 });

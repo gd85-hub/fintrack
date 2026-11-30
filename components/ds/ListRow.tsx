@@ -29,6 +29,12 @@ export type ListRowProps = {
   iconEmoji?: string;
   showChevron?: boolean;
   selected?: boolean;
+  // Optional extra segment appended to the accessibility label (e.g. a matching
+  // or item count) so screen readers hear it alongside the place and amount.
+  accessibilityExtra?: string;
+  // When set, the row announces an expanded/collapsed state. Omit for rows that
+  // do not expand so no misleading state is reported.
+  expanded?: boolean;
   onPress?: () => void;
   onLongPress?: () => void;
 };
@@ -44,6 +50,8 @@ export function ListRow({
   iconEmoji,
   showChevron = true,
   selected = false,
+  accessibilityExtra,
+  expanded,
   onPress,
   onLongPress,
 }: ListRowProps) {
@@ -59,15 +67,22 @@ export function ListRow({
     accessibilityParts.push(t('common.refundOrTopUp'));
   }
 
+  const extraLabel = accessibilityExtra?.trim() ?? '';
+  if (extraLabel.length > 0) {
+    accessibilityParts.push(extraLabel);
+  }
+
   const accessibilityLabel = accessibilityParts
     .filter((part) => part.length > 0)
     .join(', ');
+  const accessibilityState =
+    expanded === undefined ? { selected } : { expanded, selected };
 
   return (
     <Pressable
       accessibilityLabel={accessibilityLabel}
       accessibilityRole="button"
-      accessibilityState={{ selected }}
+      accessibilityState={accessibilityState}
       onHoverIn={() => setHovered(true)}
       onHoverOut={() => setHovered(false)}
       onLongPress={onLongPress}

@@ -77,6 +77,7 @@ import { type Currency, formatMoney } from '../../lib/money';
 import {
   buildPurchaseSearchIndex,
   searchPurchaseIndex,
+  type PurchaseSearchResults,
 } from '../../lib/purchaseSearch';
 import { theme, type Colors } from '../../lib/theme';
 
@@ -107,6 +108,20 @@ const purchaseRowTextOffset =
   theme.scale.space[3] +
   theme.scale.size.iconCircle +
   theme.scale.space[3];
+
+const EMPTY_SEARCH_RESULTS: PurchaseSearchResults = {
+  days: [],
+  matchingExpenseCount: 0,
+  purchaseCount: 0,
+};
+
+// A receipt's expenses can span more than one local date (individual lines are
+// editable), so the same purchase key appears under multiple day groups. Qualify
+// search presentation state by day so each day's row keeps its own matches,
+// expansion and pagination instead of colliding on the shared purchase key.
+function searchPresentationKey(date: string, unitKey: string): string {
+  return `${date}::${unitKey}`;
+}
 
 function amountForCurrency(expense: Expense, currency: Currency): number {
   if (currency === 'USD') {
@@ -290,11 +305,17 @@ function PurchaseRow({
     [matching],
   );
   const allMatch = searchMode && matching.length >= totalCount;
+  // Whether the row offers an expand/collapse affordance: ordinary rows always
+  // do; a search row does only when it has a subset to reveal (not all-match).
+  const canToggle = searchMode ? !allMatch : expandable;
 
   // Ordinary mode groups visually identical items; search mode shows individual
   // persisted records so matching and nonmatching identical records are never
-  // merged and each row keeps its exact Expense id.
-  const collapsedItems = collapseIdenticalPurchaseItems(unit.expenses);
+  // merged and each row keeps its exact Expense id. The grouping pass is skipped
+  // entirely while searching because the search branch never uses it.
+  const collapsedItems = searchMode
+    ? []
+    : collapseIdenticalPurchaseItems(unit.expenses);
   const visibleItems = collapsedItems.slice(0, visibleCount);
   const remaining = collapsedItems.length - visibleItems.length;
 
@@ -383,7 +404,7 @@ function PurchaseRow({
         onPress={() => onOpenExpense(expense.id)}
         style={({ pressed }) => [
           styles.purchaseItem,
-          !matched && styles.searchUnmatchedItem,
+          matched && expanded && styles.searchMatchedItem,
           pressed && styles.rowPressed,
         ]}
       >
@@ -411,9 +432,11 @@ function PurchaseRow({
   return (
     <View style={styles.purchaseUnit}>
       <ListRow
+        accessibilityExtra={positionLabel}
         amount={`${formatMoney(displayAmount.amountCents)} ${displayAmount.currency}`}
         amountLoading={anchorRatesLoading && amountNeedsAnchorRate}
         category={positionLabel}
+        expanded={canToggle ? (searchMode ? expanded : rowExpanded) : undefined}
         iconEmoji={iconEmoji}
         onPress={handleRowPress}
         place={header}
@@ -688,7 +711,10 @@ function HomeScreenContent() {
 
   useEffect(() => {
     // A new or changed query shows matching positions by default, dropping any
-    // stale full-purchase expansion or pagination from the previous query.
+    // stale full-purchase expansion, pagination, or day collapse from the
+    // previous query. Resetting the day collapse too ensures a purchase that now
+    // matches is never hidden inside a day the previous query had collapsed.
+    setSearchCollapsedDays(new Set());
     setSearchExpandedUnitKeys(new Set());
     setSearchUnitVisibleCounts({});
   }, [searchQuery]);
@@ -900,18 +926,28 @@ function HomeScreenContent() {
     () => buildPurchaseSearchIndex(monthlyExpenses),
     [monthlyExpenses],
   );
+  // Empty or whitespace-only queries render the ordinary feed, so skip purchase
+  // result assembly entirely rather than assembling every purchase unused.
   const purchaseSearchResults = useMemo(
-    () => searchPurchaseIndex(purchaseSearchIndex, searchQuery),
-    [purchaseSearchIndex, searchQuery],
+    () =>
+      searchActive
+        ? searchPurchaseIndex(purchaseSearchIndex, searchQuery)
+        : EMPTY_SEARCH_RESULTS,
+    [purchaseSearchIndex, searchActive, searchQuery],
   );
   // Matching persisted records per purchase, kept separate from the complete
   // purchase so rows can show matches by default without narrowing unit.expenses
-  // or re-running the search engine per row.
+  // or re-running the search engine per row. Keyed by day + purchase so a receipt
+  // whose expenses span two local dates keeps each day's matches distinct, and
+  // the already-immutable matching arrays are stored without copying.
   const searchMatchesByKey = useMemo(() => {
-    const matches = new Map<string, Expense[]>();
+    const matches = new Map<string, readonly Expense[]>();
     for (const day of purchaseSearchResults.days) {
       for (const result of day.results) {
-        matches.set(result.purchase.key, [...result.matchingExpenses]);
+        matches.set(
+          searchPresentationKey(day.date, result.purchase.key),
+          result.matchingExpenses,
+        );
       }
     }
     return matches;
@@ -1329,12 +1365,14 @@ function HomeScreenContent() {
     }));
   }
 
-  function requestPurchaseDelete(unit: PurchaseUnit) {
+  function requestPurchaseDelete(unit: PurchaseUnit, stateKey: string) {
     setPendingPurchaseDelete({
       expenseCount: unit.expenses.length,
       expenseIds: unit.expenses.map((expense) => expense.id),
       receiptId: unit.receiptId,
-      unitKey: unit.key,
+      // The day-qualified presentation key, so post-delete cleanup clears the
+      // exact search expansion/pagination entry for this day's purchase.
+      unitKey: stateKey,
     });
   }
 
@@ -1477,20 +1515,25 @@ function HomeScreenContent() {
                     }
 
                     const receiptId = unit.receiptId;
+                    // Day-qualified while searching so two day groups sharing a
+                    // receipt key never share matches or expansion state.
+                    const stateKey = searchActive
+                      ? searchPresentationKey(section.date, unit.key)
+                      : unit.key;
 
                     return (
                       <View key={unit.key}>
                         <PurchaseRow
                           anchorRatesLoading={anchorRatesLoading}
                           displayCurrency={homeCurrency}
-                          expanded={renderedExpandedUnitKeys.has(unit.key)}
+                          expanded={renderedExpandedUnitKeys.has(stateKey)}
                           matchingExpenses={
                             searchActive
-                              ? searchMatchesByKey.get(unit.key) ?? []
+                              ? searchMatchesByKey.get(stateKey) ?? []
                               : undefined
                           }
                           searchMode={searchActive}
-                          onDelete={() => requestPurchaseDelete(unit)}
+                          onDelete={() => requestPurchaseDelete(unit, stateKey)}
                           onEdit={
                             receiptId !== null
                               ? () =>
@@ -1505,12 +1548,12 @@ function HomeScreenContent() {
                           onOpenExpense={(expenseId) =>
                             router.push(`/(app)/expense/${expenseId}`)
                           }
-                          onShowMore={() => showMoreUnit(unit.key)}
-                          onToggle={() => toggleUnit(unit.key)}
+                          onShowMore={() => showMoreUnit(stateKey)}
+                          onToggle={() => toggleUnit(stateKey)}
                           rateAt={rateAt}
                           unit={unit}
                           visibleCount={
-                            renderedUnitVisibleCounts[unit.key] ??
+                            renderedUnitVisibleCounts[stateKey] ??
                             expensePageSize
                           }
                         />
@@ -1735,8 +1778,14 @@ const makeStyles = (c: Colors) => StyleSheet.create({
     borderBottomColor: c.border.default,
     borderBottomWidth: theme.sizes.border,
   },
-  searchUnmatchedItem: {
-    opacity: theme.opacity.disabled,
+  searchMatchedItem: {
+    // A restrained accent marks which items matched in the full-purchase view.
+    // Nonmatching items keep full opacity and stay tappable; the leading bar plus
+    // indentation (not color alone) and a distinct accessibility name signal the
+    // match across light and dark themes.
+    borderLeftColor: c.action.primary.fill,
+    borderLeftWidth: theme.scale.space[1],
+    paddingLeft: theme.spacing.sm,
   },
   purchaseRowSeparator: {
     backgroundColor: c.separatorInset,
