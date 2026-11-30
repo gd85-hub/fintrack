@@ -506,6 +506,20 @@ function HomeScreenContent() {
   const expenseRequestRef = useRef(0);
   const visibleMonthRef = useRef(visibleMonth);
   visibleMonthRef.current = visibleMonth;
+  // This (account-keyed) Home instance's mount flag: a deletion or refresh that
+  // completes after an account change or unmount must not run obsolete side
+  // effects (toast, dataset, loading) against a screen that is gone.
+  const mountedRef = useRef(true);
+  // Synchronous guard so rapid repeated confirmation cannot start a second
+  // deletion of the same purchase before React re-renders the dialog.
+  const deleteInFlightRef = useRef(false);
+
+  useEffect(
+    () => () => {
+      mountedRef.current = false;
+    },
+    [],
+  );
 
   const searchActive = searchQuery.trim().length > 0;
   const datasetReady = loadedMonth === visibleMonth;
@@ -687,49 +701,61 @@ function HomeScreenContent() {
     secondaryRateKey,
   ]);
 
-  useFocusEffect(
-    useCallback(() => {
-      let active = true;
-      const requestMonth = visibleMonth;
+  // Single owner of month-expense loading for every trigger — initial load, month
+  // change, focus refresh, retry and post-delete refresh. Only the latest request
+  // (by id) for the still-selected month on a mounted screen writes the dataset,
+  // error and loading states, so a superseded or stale request can neither
+  // overwrite the current dataset nor leave loading stuck.
+  const loadExpenses = useCallback(
+    async (
+      month: string,
+      options: {
+        showLoading?: boolean;
+        failMessage?: string;
+        onApplied?: () => void;
+      } = {},
+    ) => {
       const requestId = (expenseRequestRef.current += 1);
-      setLoading(true);
+      const owns = () =>
+        mountedRef.current &&
+        requestId === expenseRequestRef.current &&
+        visibleMonthRef.current === month;
+
+      if (options.showLoading !== false) {
+        setLoading(true);
+      }
       setErrorMessage('');
 
-      void listExpensesByMonth(requestMonth)
-        .then((loadedExpenses) => {
-          if (
-            active &&
-            requestId === expenseRequestRef.current &&
-            visibleMonthRef.current === requestMonth
-          ) {
-            setExpenses(loadedExpenses);
-            setLoadedMonth(requestMonth);
-          }
-        })
-        .catch((error: unknown) => {
-          console.error('Unable to load month expenses:', error);
-          if (
-            active &&
-            requestId === expenseRequestRef.current &&
-            visibleMonthRef.current === requestMonth
-          ) {
-            setErrorMessage(t('home.errorLoad'));
-          }
-        })
-        .finally(() => {
-          if (
-            active &&
-            requestId === expenseRequestRef.current &&
-            visibleMonthRef.current === requestMonth
-          ) {
-            setLoading(false);
-          }
-        });
+      try {
+        const loadedExpenses = await listExpensesByMonth(month);
+        if (owns()) {
+          setExpenses(loadedExpenses);
+          setLoadedMonth(month);
+          options.onApplied?.();
+        }
+      } catch (error: unknown) {
+        console.error('Unable to load month expenses:', error);
+        if (owns()) {
+          setErrorMessage(options.failMessage ?? t('home.errorLoad'));
+        }
+      } finally {
+        if (owns()) {
+          setLoading(false);
+        }
+      }
+    },
+    [t],
+  );
 
+  useFocusEffect(
+    useCallback(() => {
+      void loadExpenses(visibleMonth);
       return () => {
-        active = false;
+        // Leaving the screen (blur) or unmounting supersedes the in-flight focus
+        // load so a late response cannot apply after the user has moved on.
+        expenseRequestRef.current += 1;
       };
-    }, [retryKey, visibleMonth]),
+    }, [loadExpenses, retryKey, visibleMonth]),
   );
 
   const purchaseSearchIndex = useMemo(
@@ -1163,9 +1189,10 @@ function HomeScreenContent() {
   }
 
   async function handlePurchaseDelete() {
-    if (!pendingPurchaseDelete) {
+    if (!pendingPurchaseDelete || deleteInFlightRef.current) {
       return;
     }
+    deleteInFlightRef.current = true;
 
     const { expenseIds, receiptId, unitKey } = pendingPurchaseDelete;
     let deletionFailed = false;
@@ -1174,70 +1201,63 @@ function HomeScreenContent() {
     setPurchaseErrorMessage('');
 
     try {
-      for (const expenseId of expenseIds) {
-        await deleteExpense(expenseId);
-      }
-      if (receiptId !== null) {
-        await deleteReceipt(receiptId);
-      }
-    } catch (error: unknown) {
-      deletionFailed = true;
-      console.error('Unable to delete the complete purchase:', error);
-    }
-
-    if (!deletionFailed) {
-      toast.success(t('toast.expenseDeleted'));
-    }
-
-    const refreshMonth = visibleMonth;
-    const refreshRequestId = (expenseRequestRef.current += 1);
-    try {
-      const refreshedExpenses = await listExpensesByMonth(refreshMonth);
-      if (
-        refreshRequestId === expenseRequestRef.current &&
-        visibleMonthRef.current === refreshMonth
-      ) {
-        setExpenses(refreshedExpenses);
-        setLoadedMonth(refreshMonth);
-        if (deletionFailed) {
-          setPurchaseErrorMessage(t('home.deleteErrorPartial'));
+      try {
+        // Always delete the complete purchase — every original expense id plus
+        // the receipt — not just the items currently matching a search.
+        for (const expenseId of expenseIds) {
+          await deleteExpense(expenseId);
         }
+        if (receiptId !== null) {
+          await deleteReceipt(receiptId);
+        }
+      } catch (error: unknown) {
+        deletionFailed = true;
+        console.error('Unable to delete the complete purchase:', error);
       }
-    } catch (error: unknown) {
-      console.error('Unable to refresh expenses after deletion:', error);
-      if (
-        refreshRequestId === expenseRequestRef.current &&
-        visibleMonthRef.current === refreshMonth
-      ) {
-        setErrorMessage(
-          deletionFailed
-            ? t('home.deleteErrorBoth')
-            : t('home.deleteErrorRefresh'),
-        );
+
+      if (!deletionFailed && mountedRef.current) {
+        toast.success(t('toast.expenseDeleted'));
       }
+
+      // Refresh the month the user is on NOW — not the one captured before the
+      // deletion awaited — through the shared loader, so the winning request
+      // settles loading/error consistently and an obsolete deletion completion
+      // cannot supersede a newer month's request.
+      await loadExpenses(visibleMonthRef.current, {
+        showLoading: false,
+        failMessage: deletionFailed
+          ? t('home.deleteErrorBoth')
+          : t('home.deleteErrorRefresh'),
+        onApplied: deletionFailed
+          ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
+          : undefined,
+      });
     } finally {
-      setDeletingPurchase(false);
-      setPendingPurchaseDelete(null);
-      setExpandedUnitKeys((current) => {
-        const next = new Set(current);
-        next.delete(unitKey);
-        return next;
-      });
-      setSearchExpandedUnitKeys((current) => {
-        const next = new Set(current);
-        next.delete(unitKey);
-        return next;
-      });
-      setUnitVisibleCounts((current) => {
-        const next = { ...current };
-        delete next[unitKey];
-        return next;
-      });
-      setSearchUnitVisibleCounts((current) => {
-        const next = { ...current };
-        delete next[unitKey];
-        return next;
-      });
+      deleteInFlightRef.current = false;
+      if (mountedRef.current) {
+        setDeletingPurchase(false);
+        setPendingPurchaseDelete(null);
+        setExpandedUnitKeys((current) => {
+          const next = new Set(current);
+          next.delete(unitKey);
+          return next;
+        });
+        setSearchExpandedUnitKeys((current) => {
+          const next = new Set(current);
+          next.delete(unitKey);
+          return next;
+        });
+        setUnitVisibleCounts((current) => {
+          const next = { ...current };
+          delete next[unitKey];
+          return next;
+        });
+        setSearchUnitVisibleCounts((current) => {
+          const next = { ...current };
+          delete next[unitKey];
+          return next;
+        });
+      }
     }
   }
 

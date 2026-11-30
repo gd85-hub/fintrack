@@ -457,19 +457,52 @@ describe('Home local expense search', () => {
     await unmount(renderer);
   });
 
-  test('typing changes neither monthly summary nor expense/FX request counts', async () => {
-    const renderer = await renderHome([
-      expense('Milk', { merchantName: 'Lidl', amountEurCents: 1_000 }),
-      expense('Bread', { merchantName: 'Maxi', amountEurCents: 2_000 }),
+  test('a non-EUR month total needs anchor FX and survives typing and clearing', async () => {
+    // Home currency differs from the EUR anchor, so the month total requires
+    // historical anchor conversion rather than a stored column.
+    mockHomeCurrency.value = 'RSD';
+    mockEnsureAnchorRatesForRange.mockResolvedValue([
+      { date: '2026-11-20', quote: 'RSD', ratePerEur: 117 },
     ]);
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        originalCurrency: 'EUR',
+        originalAmountCents: 1_000,
+        amountEurCents: 1_000,
+        occurredOn: '2026-11-20',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Maxi',
+        originalCurrency: 'EUR',
+        originalAmountCents: 2_000,
+        amountEurCents: 2_000,
+        occurredOn: '2026-11-20',
+      }),
+    ]);
+
+    // Anchor conversion actually happened for the non-EUR total before searching.
+    expect(mockEnsureAnchorRatesForRange).toHaveBeenCalledWith(
+      'RSD',
+      expect.arrayContaining(['2026-11-20']),
+    );
     const summaryBefore = heroAmount(renderer);
+    expect(summaryBefore).not.toBe('');
     const loadsBefore = mockListExpensesByMonth.mock.calls.length;
     const fxLoadsBefore = mockEnsureAnchorRatesForRange.mock.calls.length;
+    expect(fxLoadsBefore).toBeGreaterThan(0);
 
     typeQuery(renderer, 'milk');
     typeQuery(renderer, 'mil');
     typeQuery(renderer, 'maxi');
+    act(() => {
+      searchField(renderer).props.onTrailingIconPress();
+    });
 
+    // The converted monthly total is unchanged and no extra FX/expense requests
+    // were triggered by typing or clearing the query.
     expect(heroAmount(renderer)).toEqual(summaryBefore);
     expect(mockListExpensesByMonth).toHaveBeenCalledTimes(loadsBefore);
     expect(mockEnsureAnchorRatesForRange).toHaveBeenCalledTimes(fxLoadsBefore);
@@ -784,6 +817,301 @@ describe('Home local expense search', () => {
     typeQuery(renderer, 'mi');
 
     expect(renderer.root.findByType(TextInput)).toBe(inputBefore);
+    await unmount(renderer);
+  });
+
+  test('a deletion completing after a month change refreshes the current month, not the old one', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+
+    // Expand the purchase and begin deleting it; hold the first delete pending.
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    const firstDelete = deferred<void>();
+    mockDeleteExpense.mockReturnValueOnce(firstDelete.promise);
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    // The user switches to October while the deletion is still pending, so a new
+    // month load begins.
+    const octoberFocus = deferred<Expense[]>();
+    const octoberRefresh = deferred<Expense[]>();
+    mockListExpensesByMonth
+      .mockReturnValueOnce(octoberFocus.promise)
+      .mockReturnValueOnce(octoberRefresh.promise);
+    await act(async () => {
+      renderer.root.findByType(MonthPicker).props.onSelect('2026-10');
+    });
+
+    // The obsolete November deletion now completes and triggers its refresh.
+    await act(async () => {
+      firstDelete.resolve();
+    });
+    // The stale October focus response loses to the delete-triggered refresh.
+    await act(async () => {
+      octoberFocus.resolve([
+        expense('focus', {
+          occurredOn: '2026-10-05',
+          merchantName: 'October focus stale',
+        }),
+      ]);
+    });
+    await act(async () => {
+      octoberRefresh.resolve([
+        expense('october', {
+          occurredOn: '2026-10-10',
+          merchantName: 'October current',
+        }),
+      ]);
+    });
+
+    // Loading settled on the winning request with the correct dataset — not stuck.
+    expect(rowPlaces(renderer)).toEqual(['October current']);
+    // The complete November purchase was still deleted.
+    expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
+    expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+
+    await unmount(renderer);
+  });
+
+  test('a post-delete refresh wins over an overlapping same-month focus refresh', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    const firstDelete = deferred<void>();
+    mockDeleteExpense.mockReturnValueOnce(firstDelete.promise);
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    // A same-month focus refresh starts while the deletion is pending.
+    const focusRefresh = deferred<Expense[]>();
+    const deleteRefresh = deferred<Expense[]>();
+    mockListExpensesByMonth
+      .mockReturnValueOnce(focusRefresh.promise)
+      .mockReturnValueOnce(deleteRefresh.promise);
+    await refocus();
+
+    // The deletion completes and triggers its own refresh of the same month.
+    await act(async () => {
+      firstDelete.resolve();
+    });
+    // The earlier focus refresh resolves first but is superseded.
+    await act(async () => {
+      focusRefresh.resolve([
+        expense('stale', { merchantName: 'Stale focus' }),
+      ]);
+    });
+    await act(async () => {
+      deleteRefresh.resolve([
+        expense('fresh', { merchantName: 'Fresh after delete' }),
+      ]);
+    });
+
+    expect(rowPlaces(renderer)).toEqual(['Fresh after delete']);
+
+    await unmount(renderer);
+  });
+
+  test('a successful deletion removes the purchase from active search', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('coffee', { description: 'Coffee', merchantName: 'Cafe' }),
+    ]);
+    typeQuery(renderer, 'lidl');
+    expect(rowPlaces(renderer)).toEqual(['Lidl']);
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    // After deletion the month reloads without the Lidl purchase.
+    mockListExpensesByMonth.mockResolvedValue([
+      expense('coffee', { description: 'Coffee', merchantName: 'Cafe' }),
+    ]);
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    // The query is still active and the deleted purchase is gone from results.
+    expect(searchField(renderer).props.value).toBe('lidl');
+    expect(rowPlaces(renderer)).toEqual([]);
+    expect(hasText(renderer, 'home.searchEmptyTitle')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('deleting a searched purchase deletes all its expenses and its receipt', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    // The query matches only "milk", but the purchase carries both expenses.
+    typeQuery(renderer, 'milk');
+    expect(rowPlaces(renderer)).toEqual(['Lidl']);
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
+    expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
+    expect(mockDeleteExpense).toHaveBeenCalledTimes(2);
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+
+    await unmount(renderer);
+  });
+
+  test('repeated confirmation does not start a second deletion', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+
+    const firstDelete = deferred<void>();
+    mockDeleteExpense.mockReturnValueOnce(firstDelete.promise);
+    await act(async () => {
+      const dialog = renderer.root.findByType(ConfirmDialog);
+      dialog.props.onConfirm();
+      dialog.props.onConfirm();
+    });
+
+    // The guard let only the first operation start its first delete.
+    expect(mockDeleteExpense).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      firstDelete.resolve();
+    });
+
+    // That single operation completes normally: each expense deleted once.
+    expect(mockDeleteExpense).toHaveBeenCalledTimes(2);
+    expect(mockDeleteReceipt).toHaveBeenCalledTimes(1);
+
+    await unmount(renderer);
+  });
+
+  test('an account change suppresses the old instance deletion feedback and refresh', async () => {
+    mockListExpensesByMonth.mockImplementation(async () =>
+      mockAuth.user?.id === 'user-1'
+        ? [
+            expense('milk', {
+              description: 'Milk',
+              merchantName: 'Lidl',
+              receiptId: 'receipt-a',
+            }),
+            expense('bread', {
+              description: 'Bread',
+              merchantName: 'Lidl',
+              receiptId: 'receipt-a',
+            }),
+          ]
+        : [expense('new', { merchantName: 'Second account' })],
+    );
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<HomeScreen />);
+    });
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    const firstDelete = deferred<void>();
+    mockDeleteExpense.mockReturnValueOnce(firstDelete.promise);
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    // The account switches while the deletion is pending: the old Home instance
+    // unmounts and a fresh one loads the new account.
+    mockAuth.user = { id: 'user-2' };
+    await act(async () => {
+      renderer.update(<HomeScreen />);
+    });
+    mockToastSuccess.mockClear();
+
+    // The old deletion finally completes: no toast, and the new instance's data
+    // is untouched by the obsolete refresh.
+    await act(async () => {
+      firstDelete.resolve();
+    });
+
+    expect(mockToastSuccess).not.toHaveBeenCalled();
+    expect(rowPlaces(renderer)).toEqual(['Second account']);
+    expect(rowPlaces(renderer)).not.toContain('Lidl');
+
     await unmount(renderer);
   });
 });

@@ -1,25 +1,24 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-11-28 · автор витка: Codex · задача: SEARCH-01C_
+_Обновлено: 2026-11-30 · автор витка: Claude · задача: SEARCH-01C.1_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-SEARCH-01A–01C дают чистое matching-ядро, purchase-level result model и пользовательский локальный поиск на Home по выбранному месяцу. Родитель SEARCH-01 остаётся `In progress`: SEARCH-01D (показ совпавших позиций) и SEARCH-01E (итоговый accessibility/performance audit Web/Android) открыты. Принятые DUP-01…DUP-02B.3 сохранены; REPORTS-02.3 всё ещё ждёт ручной browser/OS-проверки после отдельного Web deploy.
+SEARCH-01A–01C (matching-ядро, purchase-level result model, локальный поиск на Home) приняты. SEARCH-01C.1 — корректива владения загрузкой Home после удаления покупки (`BUG-14`). Родитель SEARCH-01 остаётся `In progress`: SEARCH-01D (показ совпавших позиций) и SEARCH-01E (итоговый audit) открыты. Принятые DUP-01…DUP-02B.3 сохранены; REPORTS-02.3 всё ещё ждёт ручной browser/OS-проверки после отдельного Web deploy. Merge в `main` не доказывает deploy.
 
 ## Только что сделано
 
-- Home переиспользует DS `SearchField`, `buildPurchaseSearchIndex()` и `searchPurchaseIndex()`; индекс строится по полному успешно загруженному месяцу, а query evaluation не вызывает повторную загрузку трат или query-dependent FX requests.
-- Результаты остаются полными Home purchase units с исходными total/edit/delete identity и хронологической группировкой. Показываются число покупок и отдельное no-results состояние; day totals во время поиска скрыты.
-- Поиск временно обходит Needs review, но не меняет его выбор. Обычные и поисковые collapse/expansion/count states разделены, поэтому очистка запроса восстанавливает прежнюю ленту.
-- Query переживает смену месяца, вход в редактор и focus refresh. Account-keyed Home boundary сбрасывает query/index/data между аккаунтами; request guards не позволяют старому month/post-delete response заменить новый dataset.
-- Primary/secondary monthly totals и наборы нужных FX dates вычисляются по полному месяцу независимо от query. Непереводимые строки не превращаются в нули.
-- Добавлены RU/EN строки и 14 Home integration tests на фильтрацию, полную покупку/сумму, Needs review, состояния списка, month/account lifecycle, edit/delete refresh, stale responses и стабильность controlled input.
-- Проверки зелёные: targeted search/Home suites — 6 suites / 112 tests, `npm run typecheck`, полный `npm run test:ci` — 59 suites / 1114 tests.
+- `app/(app)/index.tsx`: единый владелец загрузки трат `loadExpenses(month, options)` для всех триггеров — initial, смена месяца, focus refresh, retry и post-delete refresh.
+  - Владение по `requestId` (`expenseRequestRef`): единственный писатель dataset/error/loading — последний запрос для **текущего** месяца на смонтированном экране (`owns()` = mounted && requestId совпадает && `visibleMonthRef.current === month`). Он же всегда снимает `loading` в `finally`. Superseded/stale ответ не перетирает dataset и не оставляет loading залипшим.
+  - Focus-эффект вызывает `loadExpenses(visibleMonth)` и в cleanup двигает `expenseRequestRef` → in-flight focus load инвалидируется на blur/unmount.
+  - `handlePurchaseDelete`: удаляет полную покупку (все expense id + receipt), затем рефрешит **текущий** месяц `visibleMonthRef.current` через тот же `loadExpenses` (`showLoading:false`), поэтому устаревшее завершение удаления не перебивает запрос нового месяца. Partial/refresh-failure фидбэк сохранён (`failMessage`/`onApplied`).
+  - `deleteInFlightRef` — синхронная защита от повторного подтверждения (второго удаления). `mountedRef` — гасит toast/dataset/loading после смены аккаунта/unmount (экран keyed по `user.id`).
+- Тесты `lib/__tests__/homeSearch.test.tsx`: +6 сценариев (удаление завершается после смены месяца → рефреш текущего месяца, loading снят, верные данные; post-delete refresh выигрывает у перекрывающегося same-month focus refresh; успешное удаление убирает покупку из активного поиска; удаление найденной покупки удаляет все позиции + чек; повторное подтверждение не запускает второе удаление; смена аккаунта гасит фидбэк/рефреш старого экрана). Усилен финансовый инвариант: non-EUR home currency + детерминированные anchor-курсы, подтверждён факт FX-запроса до поиска, а ввод/очистка запроса не меняют итог и не добавляют FX/expense-запросов. Остальные 14 Home-тестов сохранены (итого 20).
 
 ## Состояние origin/main
 
-Baseline: `019aba3331ae9d863fbb2824bb1da85eb0228c48` (SEARCH-01B). SEARCH-01C готовится одним коммитом `feat(search): integrate local expense search into Home`; schema, API, dependencies и deploy не затронуты.
+Baseline `9d41160` (SEARCH-01C). Готовится один атомарный commit `fix(home): prevent stale purchase refreshes from superseding current loads`; затронуты `app/(app)/index.tsx` + его тест + docs. Схема/RLS/матчинг/retrieval/FX/парсинг/дизайн не трогались.
 
 ## Следующий шаг
 
@@ -27,16 +26,16 @@ SEARCH-01D: показать внутри найденной полной пок
 
 ## Открытые решения и риски
 
-- Поиск ограничен успешно загруженным выбранным месяцем; all-history retrieval остаётся SEARCH-02.
-- SEARCH-01C использует существующую full-purchase presentation: совпавшие позиции отдельно не подсвечиваются и не показываются до SEARCH-01D.
-- Безопасные локализованные category aliases не добавлены: текущая text-based provenance не позволяет отличить seeded label от пользовательского совпадения без исправления BUG-5. Оригинальные названия продолжают искаться.
-- Amount/currency search, advanced filters и semantic/multilingual providers остаются SEARCH-04/05/03.
-- Merge в `main` не означает Web/Android deploy; REPORTS-02.3 manual verification остаётся актуальной.
+- Начавшуюся запись/удаление в БД отменить нельзя — защищаются только UI-эффекты и владение загрузкой; удаление доходит до базы.
+- Post-delete refresh сознательно грузит текущий месяц: удаление покупки в ноябре во время просмотра октября рефрешит октябрь (ноябрь обновится focus-загрузкой при возврате).
+- Поиск ограничен успешно загруженным выбранным месяцем; all-history — SEARCH-02. Совпавшие позиции не выделяются до SEARCH-01D. BUG-5 (локализация user content) не трогался.
+- `typecheck` зелёный; `homeSearch` 20/20. Полный `test:ci` — прогнать в коммите. Живой browser/device-verify не делался.
+- REPORTS-02.3: фактическое browser/OS-сохранение PDF остаётся manual verification после Web deploy.
 
 ## Не трогать
 
-- Не фильтровать `purchase.expenses` до `matchingExpenses`: total, edit/delete и expansion работают с полной покупкой.
-- Не давать query/Needs review управлять monthly totals или full-month FX dependencies; поиск — только presentation filter.
-- Не смешивать обычные и поисковые collapse/expansion states и не переносить query/data через account boundary.
-- Не переводить user content по текстовому совпадению, не добавлять global cache, network-per-keystroke, ranking, amount search, semantic dependencies или schema changes без отдельной задачи.
+- Не фильтровать `purchase.expenses` до `matchingExpenses`: total, edit/delete и удаление работают с полной покупкой (все expense id + receipt).
+- Не давать query/Needs review управлять monthly totals или full-month FX dependencies.
+- Единое владение загрузкой: не вводить второй счётчик запросов и не возвращать захват идентичности запроса в удалении после await; post-delete refresh грузит текущий месяц и снимает loading через общий `loadExpenses`.
+- Не убирать `deleteInFlightRef` (анти-дабл-удаление), `mountedRef` (гашение обсолетных эффектов) и account-keyed Home boundary.
 - Сохранять DUP account/session/write guards и Web PDF lazy boundary; не включать `.env`, `supabase/.temp/*` и временные артефакты в коммиты.
