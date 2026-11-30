@@ -38,11 +38,12 @@ function expensesClient(data: unknown[], options: PageOptions = {}) {
   return { client: { select }, select, eqReceipt, eqUser, order, range };
 }
 
-// receipts: delete() → eq(id) → { error }
+// receipts: delete() → eq(id) → eq(user_id) → { error }
 function receiptsDeleteClient(error: unknown = null) {
-  const eq = jest.fn(async () => ({ error }));
-  const del = jest.fn(() => ({ eq }));
-  return { client: { delete: del }, del, eq };
+  const eqUser = jest.fn(async () => ({ error }));
+  const eqId = jest.fn(() => ({ eq: eqUser }));
+  const del = jest.fn(() => ({ eq: eqId }));
+  return { client: { delete: del }, del, eqId, eqUser };
 }
 
 function install(
@@ -102,6 +103,27 @@ describe('listReceiptExpenseIds', () => {
       message: 'page-0',
     });
   });
+
+  test('rejects a mismatched originating account before any membership read', async () => {
+    const expenses = expensesClient([{ id: 'a' }]);
+    install(expenses);
+
+    await expect(
+      listReceiptExpenseIds('r1', 'other-user'),
+    ).rejects.toBeInstanceOf(Error);
+    // The guard fires before touching the expenses table.
+    expect(fromMock).not.toHaveBeenCalled();
+  });
+
+  test('allows a matching originating account', async () => {
+    const expenses = expensesClient([{ id: 'a' }, { id: 'b' }]);
+    install(expenses);
+
+    await expect(listReceiptExpenseIds('r1', 'user-1')).resolves.toEqual([
+      'a',
+      'b',
+    ]);
+  });
 });
 
 describe('deleteReceipt', () => {
@@ -114,7 +136,31 @@ describe('deleteReceipt', () => {
     expect(expenses.eqReceipt).toHaveBeenCalledWith('receipt_id', 'r1');
     expect(expenses.eqUser).toHaveBeenCalledWith('user_id', 'user-1');
     expect(receipts.del).toHaveBeenCalledTimes(1);
-    expect(receipts.eq).toHaveBeenCalledWith('id', 'r1');
+    expect(receipts.eqId).toHaveBeenCalledWith('id', 'r1');
+    // The delete is scoped to the verified account.
+    expect(receipts.eqUser).toHaveBeenCalledWith('user_id', 'user-1');
+  });
+
+  test('rejects a mismatched originating account before any read or delete', async () => {
+    const expenses = expensesClient([]);
+    const receipts = receiptsDeleteClient(null);
+    install(expenses, receipts);
+
+    await expect(deleteReceipt('r1', 'other-user')).rejects.toBeInstanceOf(
+      Error,
+    );
+    expect(fromMock).not.toHaveBeenCalled();
+    expect(receipts.del).not.toHaveBeenCalled();
+  });
+
+  test('deletes scoped to a matching originating account', async () => {
+    const expenses = expensesClient([]);
+    const receipts = receiptsDeleteClient(null);
+    install(expenses, receipts);
+
+    await expect(deleteReceipt('r1', 'user-1')).resolves.toBeUndefined();
+    expect(receipts.eqId).toHaveBeenCalledWith('id', 'r1');
+    expect(receipts.eqUser).toHaveBeenCalledWith('user_id', 'user-1');
   });
 
   test('refuses to delete and performs no mutation when linked expenses remain', async () => {

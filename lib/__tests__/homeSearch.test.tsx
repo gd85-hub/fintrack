@@ -200,14 +200,17 @@ let mockLoadedRows: Expense[] = [];
 const mockListExpensesByMonth =
   jest.fn<(month: string) => Promise<Expense[]>>();
 const mockDeleteExpense = jest.fn<(id: string) => Promise<void>>();
-const mockDeleteReceipt = jest.fn<(id: string) => Promise<void>>();
+const mockDeleteReceipt =
+  jest.fn<(id: string, expectedUserId?: string) => Promise<void>>();
 const mockListReceiptExpenseIds =
-  jest.fn<(receiptId: string) => Promise<string[]>>();
+  jest.fn<(receiptId: string, expectedUserId?: string) => Promise<string[]>>();
 
 jest.mock('../db', () => ({
   deleteExpense: (id: string) => mockDeleteExpense(id),
-  deleteReceipt: (id: string) => mockDeleteReceipt(id),
-  listReceiptExpenseIds: (id: string) => mockListReceiptExpenseIds(id),
+  deleteReceipt: (id: string, expectedUserId?: string) =>
+    mockDeleteReceipt(id, expectedUserId),
+  listReceiptExpenseIds: (id: string, expectedUserId?: string) =>
+    mockListReceiptExpenseIds(id, expectedUserId),
   listExpensesByMonth: (month: string) => {
     const result = mockListExpensesByMonth(month);
     // Record the loaded dataset so the default membership mock can derive a
@@ -922,7 +925,7 @@ describe('Home local expense search', () => {
     // The complete November purchase was still deleted.
     expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
     expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
-    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a', 'user-1');
 
     await unmount(renderer);
   });
@@ -1050,7 +1053,7 @@ describe('Home local expense search', () => {
     expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
     expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
     expect(mockDeleteExpense).toHaveBeenCalledTimes(2);
-    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a', 'user-1');
 
     await unmount(renderer);
   });
@@ -1553,10 +1556,13 @@ describe('Home local expense search', () => {
     await expandAndDeleteFirstPurchase(renderer);
 
     // Confirmed ids equal the receipt's full membership, so deletion proceeds.
-    expect(mockListReceiptExpenseIds).toHaveBeenCalledWith('receipt-a');
+    expect(mockListReceiptExpenseIds).toHaveBeenCalledWith(
+      'receipt-a',
+      'user-1',
+    );
     expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
     expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
-    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a', 'user-1');
 
     await unmount(renderer);
   });
@@ -1777,6 +1783,143 @@ describe('Home local expense search', () => {
     expect(mockDeleteExpense).not.toHaveBeenCalled();
     expect(mockDeleteReceipt).not.toHaveBeenCalled();
     expect(rowPlaces(renderer)).toEqual(['Second account']);
+
+    await unmount(renderer);
+  });
+
+  test('duplicate membership ids cannot authorize deletion', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    // Confirmed ids are {milk, bread}; a concurrent-read anomaly returns a
+    // duplicate ('milk', 'milk'). This must fail closed, not pass on length.
+    mockListReceiptExpenseIds.mockResolvedValue(['milk', 'milk']);
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteIncompleteMembership')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('ordinary expansion is independent across two dates of one receipt', async () => {
+    const renderer = await renderHome([
+      expense('m20', {
+        description: 'Milk 20',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('m21', {
+        description: 'Milk 21',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+    ]);
+
+    // Two day-cards share receipt:receipt-a; expanding one must not expand the
+    // other (day-qualified presentation keys).
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer)).toEqual(['Milk 20']);
+
+    act(() => {
+      listRows(renderer)[1]?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer).sort()).toEqual(['Milk 20', 'Milk 21']);
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer)).toEqual(['Milk 21']);
+
+    await unmount(renderer);
+  });
+
+  test('ordinary item pagination is independent across two dates of one receipt', async () => {
+    const day20 = Array.from({ length: 12 }, (_, index) =>
+      expense(`a${index}`, {
+        description: `A${index}`,
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+        originalAmountCents: 100 + index,
+        amountEurCents: 100 + index,
+      }),
+    );
+    const day21 = Array.from({ length: 12 }, (_, index) =>
+      expense(`b${index}`, {
+        description: `B${index}`,
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+        originalAmountCents: 200 + index,
+        amountEurCents: 200 + index,
+      }),
+    );
+    const renderer = await renderHome([...day20, ...day21]);
+
+    // Expand both day-cards: each paginates to its own first page of 10.
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      listRows(renderer)[1]?.props.onPress();
+    });
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(20);
+
+    // Show more on the first day only: it reaches 12 while the second stays 10.
+    act(() => {
+      purchaseAction(renderer, 'home.showMore')?.props.onPress();
+    });
+    expect(renderer.root.findAllByType(ExpenseMiniRow)).toHaveLength(22);
+
+    await unmount(renderer);
+  });
+
+  test('clearing search restores date-independent ordinary expansion', async () => {
+    const renderer = await renderHome([
+      expense('m20', {
+        description: 'Milk 20',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('m21', {
+        description: 'Milk 21',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+    ]);
+
+    // Expand only the first day's purchase in the ordinary feed.
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    expect(miniRowDescriptions(renderer)).toEqual(['Milk 20']);
+
+    // Search (its own day-qualified state) then clear it.
+    typeQuery(renderer, 'milk');
+    act(() => {
+      searchField(renderer).props.onTrailingIconPress();
+    });
+
+    // Ordinary expansion survives and stays scoped to day one only.
+    expect(miniRowDescriptions(renderer)).toEqual(['Milk 20']);
 
     await unmount(renderer);
   });

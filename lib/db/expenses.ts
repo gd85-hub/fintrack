@@ -233,16 +233,30 @@ async function receiptExpenseIdSet(
  * destructive purchase delete to prove the confirmed expense ids are the
  * receipt's entire set, so deleting the receipt cannot detach surviving line
  * items (the `receipt_id` FK is ON DELETE SET NULL). Read errors propagate.
+ *
+ * Pass `expectedUserId` to bind the read to the account that initiated it: a
+ * mismatch (e.g. the account changed mid-flight) is rejected before any
+ * membership database access.
  */
 export async function listReceiptExpenseIds(
   receiptId: string,
+  expectedUserId?: string,
 ): Promise<string[]> {
   const userId = await authenticatedUserId();
+  if (expectedUserId != null && expectedUserId !== userId) {
+    throw new Error('Проверка состава чека относится к другому аккаунту.');
+  }
   return receiptExpenseIdSet(receiptId, userId);
 }
 
-export async function deleteReceipt(id: string): Promise<void> {
+export async function deleteReceipt(
+  id: string,
+  expectedUserId?: string,
+): Promise<void> {
   const userId = await authenticatedUserId();
+  if (expectedUserId != null && expectedUserId !== userId) {
+    throw new Error('Удаление чека относится к другому аккаунту.');
+  }
   // Fail closed: never remove a receipt whose line items still exist, or the
   // ON DELETE SET NULL FK would silently detach the survivors. This is a
   // client-side guard checked just before the delete, not transaction-level
@@ -252,7 +266,12 @@ export async function deleteReceipt(id: string): Promise<void> {
     throw new Error('Чек ещё содержит позиции и не был удалён.');
   }
 
-  const { error } = await supabase.from('receipts').delete().eq('id', id);
+  // Scope the delete to the verified account as well (RLS stays enabled).
+  const { error } = await supabase
+    .from('receipts')
+    .delete()
+    .eq('id', id)
+    .eq('user_id', userId);
 
   if (error) {
     throw error;

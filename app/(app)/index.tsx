@@ -118,21 +118,33 @@ const EMPTY_SEARCH_RESULTS: PurchaseSearchResults = {
 
 // A receipt's expenses can span more than one local date (individual lines are
 // editable), so the same purchase key appears under multiple day groups. Qualify
-// search presentation state by day so each day's row keeps its own matches,
-// expansion and pagination instead of colliding on the shared purchase key.
-function searchPresentationKey(date: string, unitKey: string): string {
+// every purchase's presentation state (expansion, pagination, matches) by its
+// day so two day-cards sharing a receipt key never collide — in both the
+// ordinary feed and search. This key is UI-only and must never reach the
+// database; persisted ids come from the PurchaseUnit's expenses.
+function purchasePresentationKey(date: string, unitKey: string): string {
   return `${date}::${unitKey}`;
 }
 
-// Order-independent exact equality of two expense-id sets. Expense ids are
-// unique, so equal length plus full containment proves the sets match — a
-// count-only check could authorize a different set of ids.
+// Exact unique-set equality of two expense-id lists. Fails closed on duplicate
+// ids in either input (offset pagination under concurrent writes can in theory
+// return a record twice) and requires equal membership both ways — a count or
+// one-way containment check could authorize a different or inconsistent set.
 function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== a.length || setB.size !== b.length) {
     return false;
   }
-  const set = new Set(a);
-  return b.every((id) => set.has(id));
+  if (setA.size !== setB.size) {
+    return false;
+  }
+  for (const id of setA) {
+    if (!setB.has(id)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function amountForCurrency(expense: Expense, currency: Currency): number {
@@ -612,7 +624,7 @@ function monthFromParam(value: string | string[] | undefined) {
   }
 }
 
-function HomeScreenContent() {
+function HomeScreenContent({ accountId }: { accountId: string }) {
   const router = useRouter();
   const { t, locale } = useLanguage();
   const { homeCurrency, loading: homeCurrencyLoading } = useHomeCurrency();
@@ -957,7 +969,7 @@ function HomeScreenContent() {
     for (const day of purchaseSearchResults.days) {
       for (const result of day.results) {
         matches.set(
-          searchPresentationKey(day.date, result.purchase.key),
+          purchasePresentationKey(day.date, result.purchase.key),
           result.matchingExpenses,
         );
       }
@@ -1411,7 +1423,9 @@ function HomeScreenContent() {
       if (receiptId !== null) {
         let membership: string[] | null = null;
         try {
-          membership = await listReceiptExpenseIds(receiptId);
+          // Bound to the account that opened this Home instance: a mismatch is
+          // rejected before any membership database access.
+          membership = await listReceiptExpenseIds(receiptId, accountId);
         } catch (error: unknown) {
           console.error('Unable to verify receipt membership:', error);
         }
@@ -1437,7 +1451,7 @@ function HomeScreenContent() {
             await deleteExpense(expenseId);
           }
           if (receiptId !== null) {
-            await deleteReceipt(receiptId);
+            await deleteReceipt(receiptId, accountId);
           }
         } catch (error: unknown) {
           deletionFailed = true;
@@ -1567,11 +1581,13 @@ function HomeScreenContent() {
                     }
 
                     const receiptId = unit.receiptId;
-                    // Day-qualified while searching so two day groups sharing a
-                    // receipt key never share matches or expansion state.
-                    const stateKey = searchActive
-                      ? searchPresentationKey(section.date, unit.key)
-                      : unit.key;
+                    // Day-qualified in both modes so two day groups sharing a
+                    // receipt key never share expansion, pagination or matches.
+                    // Ordinary and search still use separate state sets.
+                    const stateKey = purchasePresentationKey(
+                      section.date,
+                      unit.key,
+                    );
 
                     return (
                       <View key={unit.key}>
@@ -1658,7 +1674,7 @@ export default function HomeScreen() {
     return <LoadingScreen />;
   }
 
-  return <HomeScreenContent key={user.id} />;
+  return <HomeScreenContent accountId={user.id} key={user.id} />;
 }
 
 const makeStyles = (c: Colors) => StyleSheet.create({

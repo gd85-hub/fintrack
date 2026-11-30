@@ -84,7 +84,7 @@ The current model has a canonical write-time anchor plus a temporary compatibili
 ## Home and navigation
 
 - Home feed: `FlatList` → per-day raised cards on the base backdrop. Day headers are inside cards and **not sticky**. Do not restore `SectionList` or sticky headers.
-- Day collapse and purchase expansion are independent in-memory sets and reset on month change. Expansion keys use `unit.key`, not `receiptId`; every purchase is expandable.
+- Day collapse and purchase expansion are independent in-memory sets and reset on month change. Purchase expansion/pagination keys are day-qualified presentation keys (`purchasePresentationKey(date, unit.key)`) in both the ordinary feed and search, so one receipt split across dates never shares expansion/pagination between its day-cards; day collapse stays keyed by date. Ordinary and search keep separate state sets. Presentation keys are UI-only — never send them to the database; persisted ids come from the PurchaseUnit's expenses. Every purchase is expandable.
 - Rows use `components/ds/ListRow`. Preserve token-computed inset dividers and bottom padding above mobile navigation.
 - Receipt-backed rows edit through `receipt/review`; manual rows use the expense editor. Delete receipt metadata only when `receiptId` is non-null.
 - Home primary total/rows use the selected home currency; the hero may show the configured secondary currency. Do not restore the old fixed-RSD or three-currency hero rules.

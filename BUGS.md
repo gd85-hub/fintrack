@@ -35,17 +35,10 @@ Each open bug records severity, affected area, code evidence, reproduction, and 
 - **Discovered:** SEARCH-01E audit (finding B). The deletion facet was corrected in BUG-15A; the ordinary presentation-key facet and the broader product contract remain open.
 - **Evidence:** a displayed `PurchaseUnit` may hold only a **subset** of a receipt's persisted expenses, not just because a receipt's lines can be edited to different `occurred_on` **dates** (`groupExpensesByDate()` groups by local date, `buildPurchaseUnits()` per day → one `receiptId` yields one unit per day with the same `key = receipt:<id>`), but also across different **months** (the feed loads one month) and under **Needs review** filtering (the feed shows a subset). This affects **both** ordinary and search modes. Two distinct consequences:
   1. **Delete detaches survivors (mitigated by BUG-15A):** `handlePurchaseDelete` deleted only the shown slice's `expenseIds` and then `deleteReceipt(receiptId)`; because `receipt_id` is `ON DELETE SET NULL`, the surviving lines were silently detached. BUG-15A now verifies, before any mutation, that the confirmed ids are the receipt's complete account-scoped membership and **fails closed** otherwise; `deleteReceipt` also refuses to remove a receipt that still has linked expenses. These are client-side, non-transactional guards (a concurrent writer can still race).
-  2. **Shared expansion (still open → BUG-15B):** ordinary `expandedUnitKeys`/`unitVisibleCounts` are keyed by `unit.key`, so expanding a split-date receipt in one day-card expands it in the other (both day-cards share the key). Search was already day-qualified in SEARCH-01E; the ordinary feed was not.
-- **Reproduce (remaining):** add a multi-line receipt, edit one line's date to another day → Home shows it under two days; expand one (both expand). Deletion is now safely blocked with guidance to open the full receipt.
-- **Direction:** BUG-15B gives the ordinary feed day-qualified presentation keys (as SEARCH-01E did for search). Separately, decide the product rule (is a split receipt one purchase or several?) and make complete-purchase deletion receipt-aware (drop the receipt only when its last date-group is removed, or delete every line of the receipt across all dates as one purchase). Do not consider BUG-15 fully fixed until these land.
-
-### BUG-15B · 🔴 Ordinary feed shares expansion state across a split-date receipt's day-cards
-
-- **Severity:** low (UX on an edge case; no data loss)
-- **Area:** Home ordinary feed (`app/(app)/index.tsx`)
-- **Evidence:** a receipt whose lines span two dates renders as two day-cards sharing `key = receipt:<id>`. Ordinary `expandedUnitKeys`/`unitVisibleCounts`/`collapsedDays` are keyed by `unit.key` (not day-qualified), so expanding/paginating one day-card also toggles the other. Search presentation was day-qualified in SEARCH-01E; the ordinary feed was deliberately left unchanged to keep that contribution small.
-- **Reproduce:** multi-line receipt with one line moved to another day → expand one day-card → the other expands too.
-- **Direction:** reuse `searchPresentationKey(date, unit.key)` for ordinary expansion/pagination/collapse keys, with regression fixtures for a receipt spanning two dates. Small, presentation-only; no schema or grouping change.
+  2. **Shared expansion (fixed in BUG-15B):** ordinary `expandedUnitKeys`/`unitVisibleCounts` were keyed by `unit.key`, so expanding a split-date receipt in one day-card expanded it in the other. BUG-15B now day-qualifies ordinary presentation keys too.
+- **Still open:** the **product contract** for a split receipt (is it one purchase or several?) and a **transactional/RPC deletion**. The BUG-15A/15B guards are client-side and non-transactional; they do not make concurrent writes fully safe (see the residual-race note in BUG-15A).
+- **Reproduce (remaining):** none at the UI level — expansion is now isolated and unsafe deletion is blocked. What remains is the product decision and a server-side transactional delete; until those land BUG-15 is not fully fixed.
+- **Direction:** decide the product rule, then make complete-purchase deletion receipt-aware (drop the receipt only when its last date-group is removed, or delete every line of the receipt across all dates as one purchase) inside a transaction/RPC.
 
 ---
 
@@ -64,6 +57,17 @@ Each open bug records severity, affected area, code evidence, reproduction, and 
 ---
 
 ## Fixed
+
+### BUG-15B · ✅ Ordinary feed shared expansion/pagination across a split-date receipt; plus two BUG-15A hardenings
+
+- **Area:** Home (`app/(app)/index.tsx`), data layer (`lib/db/expenses.ts`)
+- **Evidence:** a receipt whose lines span two dates renders as two day-cards sharing `key = receipt:<id>`. Ordinary `expandedUnitKeys`/`unitVisibleCounts` were keyed by `unit.key` (not day-qualified), so expanding/paginating one day-card toggled the other. Search was already day-qualified in SEARCH-01E.
+- **Resolution:** the date-qualified presentation key is now used in **both** modes. `searchPresentationKey` was renamed to the neutral `purchasePresentationKey(date, unit.key)`, and the ordinary feed uses it for expansion, pagination and delete-cleanup keys (day collapse stays keyed by date; ordinary and search keep separate state sets; clearing search restores the ordinary feed). Presentation keys are UI-only and never reach the database — persisted ids come from the `PurchaseUnit`'s expenses. `PurchaseUnit.key`, Expense/Receipt ids, dates, grouping, totals and edit routes are unchanged.
+- **Adjacent BUG-15A hardenings (independent review):**
+  1. **Exact membership validation.** `sameIdSet` previously assumed unique ids and used length + one-way containment, so a duplicate (e.g. confirmed `a,b` vs retrieved `a,a`, which offset pagination under concurrent writes can in theory produce) could slip through. It now builds sets from both inputs, **fails closed** on a duplicate in either input, and requires equal membership both ways.
+  2. **Originating-account binding.** `listReceiptExpenseIds(receiptId, expectedUserId)` and `deleteReceipt(id, expectedUserId)` now take the account that initiated the delete (Home passes its boundary `accountId`, the DUP-02B.3 expected-user-id pattern); a mismatch is rejected **before** any membership database access, and the receipt delete is explicitly scoped to the verified account (`eq('user_id', …)`). RLS stays enabled; an account change during verification cannot authorize deletion (both this guard and the existing `mountedRef`).
+- **State distinctions (by design):** (a) **membership mismatch detected before mutations** → nothing is deleted, honest message, dataset untouched; (b) **remaining linked expenses detected before receipt deletion** → receipt metadata is preserved, partial-delete feedback; (c) **concurrent change between the final membership check and the actual delete** → a residual race remains (these guards are client-side, not transactional).
+- **Coverage:** `homeSearch.test.tsx` adds ordinary expansion independence across two dates of one receipt, ordinary item pagination independence across those dates, clearing search restoring date-independent ordinary expansion, and duplicate membership ids failing closed. `receiptMembership.test.ts` adds account-mismatch rejection before any read/delete and account-scoped receipt deletion. Search day-qualification (SEARCH-01E) and all BUG-15A cases are retained.
 
 ### BUG-15A · ✅ Purchase deletion could detach a partially shown receipt's surviving items
 
