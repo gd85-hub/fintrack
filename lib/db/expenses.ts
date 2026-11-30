@@ -208,7 +208,50 @@ export async function deleteExpense(id: string): Promise<void> {
   }
 }
 
+// Account-scoped, fully paginated, deterministically ordered read of every
+// expense id linked to a receipt — across all dates and months, not just the
+// loaded month or a filtered feed. Read errors propagate (via fetchAllRows).
+async function receiptExpenseIdSet(
+  receiptId: string,
+  userId: string,
+): Promise<string[]> {
+  const rows = await fetchAllRows<{ id: string }>((from, to) =>
+    supabase
+      .from('expenses')
+      .select('id')
+      .eq('receipt_id', receiptId)
+      .eq('user_id', userId)
+      .order('id', { ascending: true })
+      .range(from, to),
+  );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Complete membership of a receipt: every persisted expense id linked to it for
+ * the authenticated account, across all dates and months. Used before a
+ * destructive purchase delete to prove the confirmed expense ids are the
+ * receipt's entire set, so deleting the receipt cannot detach surviving line
+ * items (the `receipt_id` FK is ON DELETE SET NULL). Read errors propagate.
+ */
+export async function listReceiptExpenseIds(
+  receiptId: string,
+): Promise<string[]> {
+  const userId = await authenticatedUserId();
+  return receiptExpenseIdSet(receiptId, userId);
+}
+
 export async function deleteReceipt(id: string): Promise<void> {
+  const userId = await authenticatedUserId();
+  // Fail closed: never remove a receipt whose line items still exist, or the
+  // ON DELETE SET NULL FK would silently detach the survivors. This is a
+  // client-side guard checked just before the delete, not transaction-level
+  // protection — a concurrent insert after this read could still race it.
+  const remaining = await receiptExpenseIdSet(id, userId);
+  if (remaining.length > 0) {
+    throw new Error('Чек ещё содержит позиции и не был удалён.');
+  }
+
   const { error } = await supabase.from('receipts').delete().eq('id', id);
 
   if (error) {

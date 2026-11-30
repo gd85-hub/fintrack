@@ -47,6 +47,7 @@ import {
   deleteExpense,
   deleteReceipt,
   listExpensesByMonth,
+  listReceiptExpenseIds,
   type Expense,
 } from '../../lib/db';
 import {
@@ -121,6 +122,17 @@ const EMPTY_SEARCH_RESULTS: PurchaseSearchResults = {
 // expansion and pagination instead of colliding on the shared purchase key.
 function searchPresentationKey(date: string, unitKey: string): string {
   return `${date}::${unitKey}`;
+}
+
+// Order-independent exact equality of two expense-id sets. Expense ids are
+// unique, so equal length plus full containment proves the sets match — a
+// count-only check could authorize a different set of ids.
+function sameIdSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  const set = new Set(a);
+  return b.every((id) => set.has(id));
 }
 
 function amountForCurrency(expense: Expense, currency: Currency): number {
@@ -1384,70 +1396,110 @@ function HomeScreenContent() {
 
     const { expenseIds, receiptId, unitKey } = pendingPurchaseDelete;
     let deletionFailed = false;
+    let blockedMessage: string | null = null;
 
     setDeletingPurchase(true);
     setPurchaseErrorMessage('');
 
     try {
-      try {
-        // Always delete the complete purchase — every original expense id plus
-        // the receipt — not just the items currently matching a search.
-        for (const expenseId of expenseIds) {
-          await deleteExpense(expenseId);
+      // Preflight (receipt-backed purchases only): prove the confirmed expense
+      // ids are the receipt's complete persisted membership — across all dates
+      // and months, never only the loaded month or filtered feed — before any
+      // mutation. Fail closed on a mismatch or a failed verification read, so a
+      // subset delete can never detach surviving line items (receipt_id is
+      // ON DELETE SET NULL). Manual expenses carry no receipt, so they skip it.
+      if (receiptId !== null) {
+        let membership: string[] | null = null;
+        try {
+          membership = await listReceiptExpenseIds(receiptId);
+        } catch (error: unknown) {
+          console.error('Unable to verify receipt membership:', error);
         }
-        if (receiptId !== null) {
-          await deleteReceipt(receiptId);
+        // The account or screen may have become invalid while the read was
+        // pending; never start destructive mutations on a gone instance.
+        if (!mountedRef.current) {
+          return;
         }
-      } catch (error: unknown) {
-        deletionFailed = true;
-        console.error('Unable to delete the complete purchase:', error);
+        if (membership === null) {
+          blockedMessage = t('home.deleteVerifyFailed');
+        } else if (!sameIdSet(expenseIds, membership)) {
+          blockedMessage = t('home.deleteIncompleteMembership');
+        }
       }
 
-      if (!deletionFailed && mountedRef.current) {
-        toast.success(t('toast.expenseDeleted'));
-      }
+      if (blockedMessage === null) {
+        try {
+          // Delete the complete purchase — every original expense id plus the
+          // receipt — not just the items currently matching a search. The
+          // guarded deleteReceipt refuses to remove a receipt that still has
+          // linked expenses, so a concurrent insert cannot detach survivors.
+          for (const expenseId of expenseIds) {
+            await deleteExpense(expenseId);
+          }
+          if (receiptId !== null) {
+            await deleteReceipt(receiptId);
+          }
+        } catch (error: unknown) {
+          deletionFailed = true;
+          console.error('Unable to delete the complete purchase:', error);
+        }
 
-      // Refresh the month the user is on NOW — not the one captured before the
-      // deletion awaited — through the shared loader, so the winning request
-      // settles loading/error consistently and an obsolete deletion completion
-      // cannot supersede a newer month's request. If this screen unmounted during
-      // the deletion (e.g. an account change), do not start a new read at all.
-      if (mountedRef.current) {
-        await loadExpenses(visibleMonthRef.current, {
-          showLoading: false,
-          failMessage: deletionFailed
-            ? t('home.deleteErrorBoth')
-            : t('home.deleteErrorRefresh'),
-          onApplied: deletionFailed
-            ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
-            : undefined,
-        });
+        if (!deletionFailed && mountedRef.current) {
+          toast.success(t('toast.expenseDeleted'));
+        }
+
+        // Refresh the month the user is on NOW — not the one captured before the
+        // deletion awaited — through the shared loader, so the winning request
+        // settles loading/error consistently and an obsolete deletion completion
+        // cannot supersede a newer month's request. If this screen unmounted
+        // during the deletion (e.g. an account change), start no new read. A
+        // failure after mutations began (including the receipt kept because
+        // linked expenses remain) reports the honest partial-delete message.
+        if (mountedRef.current) {
+          await loadExpenses(visibleMonthRef.current, {
+            showLoading: false,
+            failMessage: deletionFailed
+              ? t('home.deleteErrorBoth')
+              : t('home.deleteErrorRefresh'),
+            onApplied: deletionFailed
+              ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
+              : undefined,
+          });
+        }
+      } else if (mountedRef.current) {
+        // Nothing was mutated: surface the honest safety message and leave the
+        // dataset untouched — no success toast, no refresh.
+        setPurchaseErrorMessage(blockedMessage);
       }
     } finally {
       deleteInFlightRef.current = false;
       if (mountedRef.current) {
         setDeletingPurchase(false);
         setPendingPurchaseDelete(null);
-        setExpandedUnitKeys((current) => {
-          const next = new Set(current);
-          next.delete(unitKey);
-          return next;
-        });
-        setSearchExpandedUnitKeys((current) => {
-          const next = new Set(current);
-          next.delete(unitKey);
-          return next;
-        });
-        setUnitVisibleCounts((current) => {
-          const next = { ...current };
-          delete next[unitKey];
-          return next;
-        });
-        setSearchUnitVisibleCounts((current) => {
-          const next = { ...current };
-          delete next[unitKey];
-          return next;
-        });
+        // On a blocked purchase nothing changed, so keep the row's expansion so
+        // the user can open the receipt and review every item before retrying.
+        if (blockedMessage === null) {
+          setExpandedUnitKeys((current) => {
+            const next = new Set(current);
+            next.delete(unitKey);
+            return next;
+          });
+          setSearchExpandedUnitKeys((current) => {
+            const next = new Set(current);
+            next.delete(unitKey);
+            return next;
+          });
+          setUnitVisibleCounts((current) => {
+            const next = { ...current };
+            delete next[unitKey];
+            return next;
+          });
+          setSearchUnitVisibleCounts((current) => {
+            const next = { ...current };
+            delete next[unitKey];
+            return next;
+          });
+        }
       }
     }
   }

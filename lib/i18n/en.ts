@@ -172,6 +172,10 @@ export const en = {
       "Couldn't delete the purchase or update the list. Try again.",
     deleteErrorRefresh:
       "Purchase deleted, but the list couldn't update. Try again.",
+    deleteIncompleteMembership:
+      "This view doesn't contain every item in the receipt. Open the receipt to review all items before deleting.",
+    deleteVerifyFailed:
+      "Couldn't verify the receipt's items. Nothing was deleted — try again.",
     closeMonthPicker: 'Close month picker',
     selectMonthValue: 'Select {{month}}',
     itemCount: {

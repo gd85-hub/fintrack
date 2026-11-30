@@ -196,15 +196,31 @@ jest.mock('../../contexts/ToastContext', () => ({
   useToast: () => ({ error: mockToastError, success: mockToastSuccess }),
 }));
 
+let mockLoadedRows: Expense[] = [];
 const mockListExpensesByMonth =
   jest.fn<(month: string) => Promise<Expense[]>>();
 const mockDeleteExpense = jest.fn<(id: string) => Promise<void>>();
 const mockDeleteReceipt = jest.fn<(id: string) => Promise<void>>();
+const mockListReceiptExpenseIds =
+  jest.fn<(receiptId: string) => Promise<string[]>>();
 
 jest.mock('../db', () => ({
   deleteExpense: (id: string) => mockDeleteExpense(id),
   deleteReceipt: (id: string) => mockDeleteReceipt(id),
-  listExpensesByMonth: (month: string) => mockListExpensesByMonth(month),
+  listReceiptExpenseIds: (id: string) => mockListReceiptExpenseIds(id),
+  listExpensesByMonth: (month: string) => {
+    const result = mockListExpensesByMonth(month);
+    // Record the loaded dataset so the default membership mock can derive a
+    // receipt's full persisted set the way the real data layer would, without
+    // altering the promise the component awaits.
+    void Promise.resolve(result).then(
+      (rows) => {
+        mockLoadedRows = rows;
+      },
+      () => {},
+    );
+    return result;
+  },
 }));
 
 const mockEnsureAnchorRatesForRange =
@@ -378,6 +394,15 @@ beforeEach(() => {
   mockDeleteExpense.mockResolvedValue(undefined);
   mockDeleteReceipt.mockReset();
   mockDeleteReceipt.mockResolvedValue(undefined);
+  mockLoadedRows = [];
+  mockListReceiptExpenseIds.mockReset();
+  // By default a receipt's complete membership equals the loaded dataset's rows
+  // for that receipt, mirroring a single-month, fully loaded, unfiltered feed.
+  mockListReceiptExpenseIds.mockImplementation(async (receiptId: string) =>
+    mockLoadedRows
+      .filter((row) => row.receiptId === receiptId)
+      .map((row) => row.id),
+  );
   mockEnsureAnchorRatesForRange.mockReset();
   mockEnsureAnchorRatesForRange.mockResolvedValue([]);
   mockParams.month = '2026-11';
@@ -1495,6 +1520,263 @@ describe('Home local expense search', () => {
     // expanded/collapsed state is announced.
     expect(header?.props.accessibilityExtra).toBe('home.itemCount');
     expect(header?.props.expanded).toBeUndefined();
+
+    await unmount(renderer);
+  });
+
+  async function expandAndDeleteFirstPurchase(renderer: ReactTestRenderer) {
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+  }
+
+  test('a complete single-day receipt still deletes normally', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    // Confirmed ids equal the receipt's full membership, so deletion proceeds.
+    expect(mockListReceiptExpenseIds).toHaveBeenCalledWith('receipt-a');
+    expect(mockDeleteExpense).toHaveBeenCalledWith('milk');
+    expect(mockDeleteExpense).toHaveBeenCalledWith('bread');
+    expect(mockDeleteReceipt).toHaveBeenCalledWith('receipt-a');
+
+    await unmount(renderer);
+  });
+
+  test('a manual expense deletes without a membership request', async () => {
+    const renderer = await renderHome([
+      expense('solo', { description: 'Solo', merchantName: 'Solo shop' }),
+    ]);
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockListReceiptExpenseIds).not.toHaveBeenCalled();
+    expect(mockDeleteExpense).toHaveBeenCalledWith('solo');
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+
+    await unmount(renderer);
+  });
+
+  test('a purchase showing only one day of a split-date receipt is blocked before any mutation', async () => {
+    const renderer = await renderHome([
+      expense('m20', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('b21', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+    ]);
+
+    // The first day's row carries only m20, but the receipt's membership is both.
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteIncompleteMembership')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('a purchase whose receipt also spans another month is blocked', async () => {
+    const renderer = await renderHome([
+      expense('nov', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+    ]);
+    // The receipt has a line in another month the loaded feed cannot see.
+    mockListReceiptExpenseIds.mockResolvedValue(['nov', 'oct-hidden']);
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteIncompleteMembership')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('a search result showing only one date group of a receipt is blocked', async () => {
+    const renderer = await renderHome([
+      expense('m20', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+      expense('m21', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-21',
+      }),
+    ]);
+    typeQuery(renderer, 'milk');
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+
+    await unmount(renderer);
+  });
+
+  test('deletion is blocked when Needs review hides part of the receipt', async () => {
+    const renderer = await renderHome([
+      expense('needs', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+        categorySlug: 'uncategorized',
+      }),
+      expense('ok', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+        occurredOn: '2026-11-20',
+      }),
+    ]);
+
+    // Needs review shows only the uncategorized line of the receipt.
+    act(() => {
+      needsReviewToggle(renderer)?.props.onPress();
+    });
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteIncompleteMembership')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('a same-size but different membership set cannot authorize deletion', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    // Same count (2) as the shown purchase, but one id differs: a count-only
+    // check would wrongly authorize deleting the wrong set.
+    mockListReceiptExpenseIds.mockResolvedValue(['milk', 'OTHER']);
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteIncompleteMembership')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('a failed membership verification blocks deletion with no mutation', async () => {
+    const renderer = await renderHome([
+      expense('milk', {
+        description: 'Milk',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+      expense('bread', {
+        description: 'Bread',
+        merchantName: 'Lidl',
+        receiptId: 'receipt-a',
+      }),
+    ]);
+    mockListReceiptExpenseIds.mockRejectedValue(new Error('offline'));
+
+    await expandAndDeleteFirstPurchase(renderer);
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(hasText(renderer, 'home.deleteVerifyFailed')).toBe(true);
+
+    await unmount(renderer);
+  });
+
+  test('an account change during membership verification performs no mutations', async () => {
+    mockListExpensesByMonth.mockImplementation(async () =>
+      mockAuth.user?.id === 'user-1'
+        ? [
+            expense('milk', {
+              description: 'Milk',
+              merchantName: 'Lidl',
+              receiptId: 'receipt-a',
+            }),
+            expense('bread', {
+              description: 'Bread',
+              merchantName: 'Lidl',
+              receiptId: 'receipt-a',
+            }),
+          ]
+        : [expense('new', { merchantName: 'Second account' })],
+    );
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(<HomeScreen />);
+    });
+
+    // Hold the membership verification pending across the account switch.
+    const pendingMembership = deferred<string[]>();
+    mockListReceiptExpenseIds.mockReturnValueOnce(pendingMembership.promise);
+
+    act(() => {
+      listRows(renderer)[0]?.props.onPress();
+    });
+    act(() => {
+      purchaseAction(renderer, 'home.deletePurchase')?.props.onPress();
+    });
+    await act(async () => {
+      renderer.root.findByType(ConfirmDialog).props.onConfirm();
+    });
+
+    mockAuth.user = { id: 'user-2' };
+    await act(async () => {
+      renderer.update(<HomeScreen />);
+    });
+
+    // The verification resolves (even with a matching set) after the old instance
+    // unmounted: the gone instance must start no destructive mutation.
+    await act(async () => {
+      pendingMembership.resolve(['milk', 'bread']);
+    });
+
+    expect(mockDeleteExpense).not.toHaveBeenCalled();
+    expect(mockDeleteReceipt).not.toHaveBeenCalled();
+    expect(rowPlaces(renderer)).toEqual(['Second account']);
 
     await unmount(renderer);
   });
