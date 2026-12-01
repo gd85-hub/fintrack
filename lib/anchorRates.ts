@@ -1,4 +1,7 @@
 import { localDateToISO, parseLocalISO } from './dates';
+// Imported from the module, not the db barrel: the barrel re-exports expenses,
+// which imports this file, so the barrel would create an import cycle.
+import { fetchAllRows } from './db/pagination';
 import { ANCHOR_CURRENCY } from './fxDisplay';
 import { normalizeCurrencyCode } from './money';
 import { supabase } from './supabase';
@@ -263,20 +266,29 @@ export async function fetchAnchorRatesForRange(
   }
 
   const paddedFromISO = shiftCalendarDate(fromISO, -10);
-  const { data, error } = await supabase
-    .from('fx_rates')
-    .select(RATE_SELECTION)
-    .eq('base_currency', ANCHOR_CURRENCY)
-    .eq('quote_currency', normalizedQuote)
-    .lte('date', toISO)
-    .gte('date', paddedFromISO)
-    .order('date', { ascending: false });
+  // A historical range holds one row per settled day, so its row count is
+  // unbounded: a single request is silently capped by the server's max-rows and
+  // would drop the older end of the window, making covered dates look
+  // unconvertible and triggering pointless synchronization. Exhaust bounded
+  // pages instead. The (date, base_currency, quote_currency) primary key makes
+  // date ordering unique and deterministic for this fixed base/quote pair, so
+  // offset paging over the range is complete and needs no extra tie-breaker.
+  // Any failing page rejects the whole retrieval — never a partial dataset.
+  const rows = await fetchAllRows<unknown>((from, to) =>
+    supabase
+      .from('fx_rates')
+      .select(RATE_SELECTION)
+      .eq('base_currency', ANCHOR_CURRENCY)
+      .eq('quote_currency', normalizedQuote)
+      .lte('date', toISO)
+      .gte('date', paddedFromISO)
+      .order('date', { ascending: false })
+      .range(from, to),
+  );
 
-  if (error) {
-    throw error;
-  }
-
-  const rates = parseSelectedRows(data);
+  // Coverage and the bounded fallback below are judged only on the complete
+  // range, so a truncated read can never cause a wrong rate selection.
+  const rates = parseSelectedRows(rows);
   if (pickRateOnOrBefore(rates, normalizedQuote, fromISO)) {
     return rates;
   }
