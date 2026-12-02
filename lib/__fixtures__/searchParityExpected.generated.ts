@@ -34,6 +34,16 @@ export const NORMALIZATION_EXPECTED: Readonly<Record<string, string>> = {
   "cyrillic-decomposed-short-i": "й й й й",
   "cyrillic-with-stress-mark": "молоко́",
   "greek-final-sigma": "οδος σος σ οδος σ ς",
+  "greek-sigma-after-ypogegrammeni": "ͅσ",
+  "greek-sigma-before-ypogegrammeni": "aςͅ",
+  "greek-sigma-cased-then-ignorable": "ᾳς",
+  "greek-sigma-ypogegrammeni-both-sides": "ͅσͅ",
+  "greek-sigma-after-modifier-letter": "hς",
+  "greek-sigma-before-modifier-letter": "ασh",
+  "greek-sigma-between-cased": "ασβ",
+  "greek-sigma-after-digit": "1σ",
+  "greek-sigma-after-space": "α σ",
+  "greek-sigma-before-combining-acute": "ας́",
   "greek-mixed-case": "ελληνικά ελληνικα ελληνικά",
   "mixed-script": "молоко milk γαλα",
   "arabic": "لبن حليب",
@@ -49,6 +59,9 @@ export const NORMALIZATION_EXPECTED: Readonly<Record<string, string>> = {
   "roman-numerals": "xii xii",
   "emoji": "milk",
   "variation-selector": "️ coffee",
+  "variation-selector-after-latin": "a",
+  "variation-selector-after-cyrillic": "и️",
+  "variation-selector-supplement": "a и󠄀",
   "zero-width-joiner-sequence": "‍ ‍ family",
   "ascii-punctuation": "milk bread cheese",
   "unicode-punctuation": "молоко хлеб kafa",
@@ -65,6 +78,18 @@ export const NORMALIZATION_EXPECTED: Readonly<Record<string, string>> = {
   "supplementary-combining-mark": "a",
   "supplementary-tag-characters": "milk󠁁",
   "combining-enclosing-mark": "a и⃝",
+};
+
+/**
+ * Normalized output for the recent-Unicode canaries. Gated on the
+ * JavaScript side; reported informationally cross-runtime, because a server
+ * with older Unicode data legitimately differs.
+ */
+export const VERSION_SENSITIVE_EXPECTED: Readonly<Record<string, string>> = {
+  "unicode-14-glagolitic": "ⱟ",
+  "unicode-15-latin-rams-horn": "ɤ",
+  "unicode-15-latin-s-stroke": "ꟍ",
+  "unicode-16-garay": "𐵰𐵲",
 };
 
 /** Matching expense ids per matching fixture label, in oracle order. */
@@ -97,9 +122,12 @@ export const MATCHING_EXPECTED: Readonly<
   "regex-metacharacters-literal": ["m1-receipt-milk", "m2-receipt-chocolate", "m6-metacharacters"],
   "regex-star-literal": ["m6-metacharacters"],
   "backslash-literal": ["m6-metacharacters"],
+  "greek-final-sigma-query": ["m7-greek-sigma"],
+  "greek-medial-sigma-query": [],
+  "greek-uppercase-query": ["m7-greek-sigma"],
   "no-match": [],
-  "blank": ["m1-receipt-milk", "m2-receipt-chocolate", "m3-cyrillic", "m4-manual-taxi", "m5-diacritics", "m6-metacharacters"],
-  "whitespace-only": ["m1-receipt-milk", "m2-receipt-chocolate", "m3-cyrillic", "m4-manual-taxi", "m5-diacritics", "m6-metacharacters"],
+  "blank": ["m1-receipt-milk", "m2-receipt-chocolate", "m3-cyrillic", "m4-manual-taxi", "m5-diacritics", "m6-metacharacters", "m7-greek-sigma"],
+  "whitespace-only": ["m1-receipt-milk", "m2-receipt-chocolate", "m3-cyrillic", "m4-manual-taxi", "m5-diacritics", "m6-metacharacters", "m7-greek-sigma"],
   "normalizes-to-empty": [],
 };
 
@@ -127,4 +155,17 @@ export const PROPERTY_RANGE_COUNTS: Readonly<Record<string, number>> = {
   "whitespace": 10,
   "cased": 158,
   "caseIgnorable": 464,
+  "casedNotCaseIgnorable": 151,
+};
+
+/**
+ * Informational: sizes of the derived probe sets. A change here means the
+ * Unicode tables moved under the corpus, so expectations need regenerating
+ * rather than the assertion relaxing.
+ */
+export const PROBE_COUNTS: Readonly<Record<string, number>> = {
+  casedAndCaseIgnorable: 268,
+  simpleLowercaseMappings: 1487,
+  codePointProbes: 26864,
+  contextualProbes: 16176,
 };

@@ -50,6 +50,20 @@ export const NORMALIZATION_FIXTURES: readonly NormalizationFixture[] = [
   { label: 'cyrillic-decomposed-short-i', input: 'й й Й Й' },
   { label: 'cyrillic-with-stress-mark', input: 'молоко́' },
   { label: 'greek-final-sigma', input: 'ΟΔΟΣ ΣΟΣ Σ οδος σ ς' },
+  // Final_Sigma contexts. 268 code points are both Cased and Case_Ignorable,
+  // and the Unicode algorithm skips them in both directions instead of
+  // accepting them as the cased character the context requires. The first two
+  // are the confirmed SEARCH-02B.1 counterexamples.
+  { label: 'greek-sigma-after-ypogegrammeni', input: 'ͅΣ' },
+  { label: 'greek-sigma-before-ypogegrammeni', input: 'AΣͅ' },
+  { label: 'greek-sigma-cased-then-ignorable', input: 'ᾼΣ' },
+  { label: 'greek-sigma-ypogegrammeni-both-sides', input: 'ͅΣͅ' },
+  { label: 'greek-sigma-after-modifier-letter', input: 'ʰΣ' },
+  { label: 'greek-sigma-before-modifier-letter', input: 'ΑΣʰ' },
+  { label: 'greek-sigma-between-cased', input: 'ΑΣΒ' },
+  { label: 'greek-sigma-after-digit', input: '1Σ' },
+  { label: 'greek-sigma-after-space', input: 'Α Σ' },
+  { label: 'greek-sigma-before-combining-acute', input: 'ΑΣ́' },
   { label: 'greek-mixed-case', input: 'Ελληνικά ΕΛΛΗΝΙΚΑ ελληνικά' },
   { label: 'mixed-script', input: 'Молоко milk ΓΑΛΑ' },
   { label: 'arabic', input: 'لبن حليب' },
@@ -66,7 +80,13 @@ export const NORMALIZATION_FIXTURES: readonly NormalizationFixture[] = [
   { label: 'superscript-and-fraction', input: 'm² x³ ½' },
   { label: 'roman-numerals', input: 'Ⅻ ⅻ' },
   { label: 'emoji', input: '🥛 milk 🧀' },
+  // Variation selectors are Mn — Unicode *marks*, not format characters — so
+  // they follow the Latin-base rule like any other mark. ZWJ (Cf) and tag
+  // characters (Cf) are format characters and are not marks.
   { label: 'variation-selector', input: '☕️ coffee' },
+  { label: 'variation-selector-after-latin', input: 'a️' },
+  { label: 'variation-selector-after-cyrillic', input: 'и️' },
+  { label: 'variation-selector-supplement', input: 'a\u{e0100} и\u{e0100}' },
   { label: 'zero-width-joiner-sequence', input: '👨‍👩‍👧 family' },
   { label: 'ascii-punctuation', input: 'milk,bread;cheese!' },
   { label: 'unicode-punctuation', input: '«молоко» — «хлеб»… „kafa“' },
@@ -85,6 +105,29 @@ export const NORMALIZATION_FIXTURES: readonly NormalizationFixture[] = [
   { label: 'supplementary-combining-mark', input: 'a\u{1d167}' },
   { label: 'supplementary-tag-characters', input: 'milk\u{e0041}' },
   { label: 'combining-enclosing-mark', input: 'a⃝ и⃝' },
+] as const;
+
+/**
+ * Characters whose casing arrived in a recent Unicode version. They are
+ * representable in PostgreSQL `text`, so they are replayed cross-runtime, but
+ * they are reported **separately and informationally**: a server whose ICU or
+ * ctype data predates the version in question will legitimately disagree with
+ * Node, and that is a runtime-version fact rather than a defect in the
+ * candidate. Treating them as a gate would only encourage weakening the gate.
+ *
+ * They form a version ladder, so the comparison report says which Unicode
+ * level the server actually implements rather than guessing from a version
+ * string.
+ */
+export const UNICODE_VERSION_SENSITIVE: readonly NormalizationFixture[] = [
+  // Glagolitic capital letter CAUDATE CHRIVI -> U+2C5F (Unicode 14.0).
+  { label: 'unicode-14-glagolitic', input: 'Ⱟ' },
+  // Latin capital letter RAMS HORN -> U+0264 (Unicode 15.0).
+  { label: 'unicode-15-latin-rams-horn', input: 'Ɤ' },
+  // Latin capital letter S WITH DIAGONAL STROKE -> U+A7CD (Unicode 15.0).
+  { label: 'unicode-15-latin-s-stroke', input: 'Ꟍ' },
+  // Garay capital letter -> U+10D70 (Unicode 16.0).
+  { label: 'unicode-16-garay', input: '\u{10d50}\u{10d52}' },
 ] as const;
 
 /**
@@ -175,6 +218,36 @@ export const MATCHING_EXPENSES: readonly ParityExpenseRow[] = [
     categoryName: 'Drinks',
     note: 'a*b (c) [d]',
   },
+  {
+    // Contextual Greek casing inside the matching path, not just in isolated
+    // normalization: the stored text ends in a capital sigma that must become
+    // a *final* sigma, and the oracle does not fold ς and σ together.
+    id: 'm7-greek-sigma',
+    description: 'ΟΔΟΣ ΣΟΣ',
+    rawName: 'ΓΑΛΑ ΦΡΕΣΚΟ',
+    merchantName: 'Σκλαβενίτης',
+    merchantLabel: null,
+    categoryName: 'Τρόφιμα',
+    note: '',
+  },
+] as const;
+
+/**
+ * The searchable fields, in the order `buildExpenseSearchIndex` normalizes and
+ * joins them, with the column name a server-side implementation would use.
+ * Shared so the cross-runtime harness cannot drift into a different field set
+ * or a different join order than the oracle.
+ */
+export const MATCHING_FIELDS: readonly Readonly<{
+  field: keyof Omit<ParityExpenseRow, 'id'>;
+  column: string;
+}>[] = [
+  { field: 'description', column: 'description' },
+  { field: 'rawName', column: 'raw_name' },
+  { field: 'merchantName', column: 'merchant_name' },
+  { field: 'merchantLabel', column: 'merchant_label' },
+  { field: 'categoryName', column: 'category_name' },
+  { field: 'note', column: 'note' },
 ] as const;
 
 export type MatchingFixture = Readonly<{
@@ -210,6 +283,9 @@ export const MATCHING_FIXTURES: readonly MatchingFixture[] = [
   { label: 'regex-metacharacters-literal', query: '(c) [d]' },
   { label: 'regex-star-literal', query: 'a*b' },
   { label: 'backslash-literal', query: 'juice\\100' },
+  { label: 'greek-final-sigma-query', query: 'οδος' },
+  { label: 'greek-medial-sigma-query', query: 'οδοσ' },
+  { label: 'greek-uppercase-query', query: 'ΓΑΛΑ' },
   { label: 'no-match', query: 'qqqq' },
   { label: 'blank', query: '' },
   { label: 'whitespace-only', query: '    \t' },
@@ -261,6 +337,15 @@ export function oracleNormalize(value: string): string {
   const index = buildExpenseSearchIndex([
     { ...BLANK_EXPENSE, description: value },
   ]);
+  return index.entries[0]?.searchableText ?? '';
+}
+
+/**
+ * The oracle's joined searchable text for one row — the value a server-side
+ * `concat_ws(' ', nullif(search_normalize(description), ''), …)` must produce.
+ */
+export function oracleSearchableText(row: ParityExpenseRow): string {
+  const index = buildExpenseSearchIndex([toParityExpense(row)]);
   return index.entries[0]?.searchableText ?? '';
 }
 

@@ -48,9 +48,40 @@ export const ORACLE_PATTERNS = {
 
 export type OraclePropertyName = keyof typeof ORACLE_PATTERNS;
 
-export const ORACLE_PROPERTY_NAMES = Object.keys(
-  ORACLE_PATTERNS,
-) as readonly OraclePropertyName[];
+/**
+ * The character sets the candidate emits, each a membership test composed from
+ * `ORACLE_PATTERNS` alone.
+ *
+ * `casedNotCaseIgnorable` is the set the Unicode `Final_Sigma` condition
+ * actually needs. 268 code points are **both** `Cased` and `Case_Ignorable`
+ * (U+0345 COMBINING GREEK YPOGEGRAMMENI, the modifier letters U+02B0…, the
+ * phonetic modifiers U+1D2C…, and others). The Unicode algorithm tests
+ * `Case_Ignorable` *first* and skips such a character, so the character that
+ * terminates the backward or forward scan must be cased and **not**
+ * case-ignorable. Spelling the context as `Cased Case_Ignorable*` instead lets
+ * a regex satisfy the cased half with an ignorable character and mis-cases
+ * sigma in both directions (SEARCH-02B.2A).
+ */
+export const ORACLE_SET_TESTS = {
+  latin: (character: string) => ORACLE_PATTERNS.latin.test(character),
+  mark: (character: string) => ORACLE_PATTERNS.mark.test(character),
+  punctuationOrSymbol: (character: string) =>
+    ORACLE_PATTERNS.punctuationOrSymbol.test(character),
+  whitespace: (character: string) =>
+    ORACLE_PATTERNS.whitespace.test(character),
+  cased: (character: string) => ORACLE_PATTERNS.cased.test(character),
+  caseIgnorable: (character: string) =>
+    ORACLE_PATTERNS.caseIgnorable.test(character),
+  casedNotCaseIgnorable: (character: string) =>
+    ORACLE_PATTERNS.cased.test(character) &&
+    !ORACLE_PATTERNS.caseIgnorable.test(character),
+} as const;
+
+export type OracleSetName = keyof typeof ORACLE_SET_TESTS;
+
+export const ORACLE_SET_NAMES = Object.keys(
+  ORACLE_SET_TESTS,
+) as readonly OracleSetName[];
 
 /**
  * Collapses the code points a predicate accepts into ascending, non-adjacent
@@ -82,20 +113,18 @@ export function deriveRanges(
   return ranges;
 }
 
-const propertyRangeCache = new Map<OraclePropertyName, CodePointRange[]>();
+const propertyRangeCache = new Map<OracleSetName, CodePointRange[]>();
 
-/** Ranges of one oracle property, memoized (a full scan takes ~80 ms). */
-export function derivePropertyRanges(
-  name: OraclePropertyName,
-): CodePointRange[] {
+/** Ranges of one derived character set, memoized (a full scan takes ~80 ms). */
+export function derivePropertyRanges(name: OracleSetName): CodePointRange[] {
   const cached = propertyRangeCache.get(name);
   if (cached) {
     return cached;
   }
 
-  const pattern = ORACLE_PATTERNS[name];
+  const test = ORACLE_SET_TESTS[name];
   const ranges = deriveRanges((codePoint) =>
-    pattern.test(String.fromCodePoint(codePoint)),
+    test(String.fromCodePoint(codePoint)),
   );
   propertyRangeCache.set(name, ranges);
   return ranges;
@@ -119,7 +148,7 @@ export function parityProbeCodePoints(): number[] {
     probes.add(codePoint);
   }
 
-  for (const name of ORACLE_PROPERTY_NAMES) {
+  for (const name of ORACLE_SET_NAMES) {
     for (const [start, end] of derivePropertyRanges(name)) {
       for (const codePoint of [
         start - 1,
@@ -157,6 +186,94 @@ export function parityProbeCodePoints(): number[] {
   }
 
   return [...probes].sort((left, right) => left - right);
+}
+
+/**
+ * Code points that are **both** `Cased` and `Case_Ignorable`. These are the
+ * only inputs for which the two readings of the `Final_Sigma` context differ,
+ * so they are the trap the SEARCH-02B.1 candidate fell into. Derived, not
+ * listed.
+ */
+export function casedAndCaseIgnorableCodePoints(): number[] {
+  const codePoints: number[] = [];
+  for (const [start, end] of derivePropertyRanges('caseIgnorable')) {
+    for (let codePoint = start; codePoint <= end; codePoint += 1) {
+      if (ORACLE_SET_TESTS.cased(String.fromCodePoint(codePoint))) {
+        codePoints.push(codePoint);
+      }
+    }
+  }
+  return codePoints;
+}
+
+const GREEK_CAPITAL_SIGMA = 'Σ';
+
+/**
+ * Contexts in which a single probe character can change the result for its
+ * neighbours. A single-code-point sweep cannot establish contextual
+ * equivalence: `Final_Sigma` depends on both neighbours, and mark stripping
+ * depends on whether the preceding base is Latin.
+ */
+export const CONTEXT_TEMPLATES: readonly Readonly<{
+  label: string;
+  build: (probe: string) => string;
+}>[] = [
+  { label: 'before-sigma', build: (probe) => `${probe}${GREEK_CAPITAL_SIGMA}` },
+  { label: 'after-sigma', build: (probe) => `${GREEK_CAPITAL_SIGMA}${probe}` },
+  {
+    label: 'cased-then-probe-then-sigma',
+    build: (probe) => `Α${probe}${GREEK_CAPITAL_SIGMA}`,
+  },
+  {
+    label: 'sigma-then-probe-then-cased',
+    build: (probe) => `${GREEK_CAPITAL_SIGMA}${probe}Β`,
+  },
+  { label: 'after-latin-base', build: (probe) => `a${probe}` },
+  { label: 'before-latin-base', build: (probe) => `${probe}a` },
+  { label: 'after-cyrillic-base', build: (probe) => `и${probe}` },
+  { label: 'between-latin-bases', build: (probe) => `a${probe}b` },
+];
+
+/**
+ * A deterministic multi-character probe set: every code point that is both
+ * cased and case-ignorable, plus both endpoints of every derived range, placed
+ * in each context above. Surrogates and NUL are excluded, so the whole set is
+ * representable in PostgreSQL `text` and can be replayed cross-runtime.
+ */
+export function contextualProbeStrings(): readonly Readonly<{
+  label: string;
+  value: string;
+}>[] {
+  const focus = new Set<number>(casedAndCaseIgnorableCodePoints());
+
+  for (const name of ORACLE_SET_NAMES) {
+    for (const [start, end] of derivePropertyRanges(name)) {
+      focus.add(start);
+      focus.add(end);
+    }
+  }
+
+  focus.delete(0);
+  for (
+    let codePoint = SURROGATE_RANGE[0];
+    codePoint <= SURROGATE_RANGE[1];
+    codePoint += 1
+  ) {
+    focus.delete(codePoint);
+  }
+
+  const probes: { label: string; value: string }[] = [];
+  for (const codePoint of [...focus].sort((left, right) => left - right)) {
+    const probe = String.fromCodePoint(codePoint);
+    const hex = codePoint.toString(16).toUpperCase().padStart(4, '0');
+    for (const template of CONTEXT_TEMPLATES) {
+      probes.push({
+        label: `${template.label}:U+${hex}`,
+        value: template.build(probe),
+      });
+    }
+  }
+  return probes;
 }
 
 /**
@@ -199,13 +316,13 @@ function toJavaScriptCharacterClass(
   return `[${body}]`;
 }
 
-function classFor(name: OraclePropertyName): string {
+function classFor(name: OracleSetName): string {
   return toJavaScriptCharacterClass(derivePropertyRanges(name));
 }
 
 type CandidateExpressions = {
   caseIgnorableClass: string;
-  casedClass: string;
+  casedNotCaseIgnorableClass: string;
   finalSigma: RegExp;
   latinClass: string;
   markClass: string;
@@ -228,14 +345,18 @@ function expressions(): CandidateExpressions {
 
   const latinClass = classFor('latin');
   const markClass = classFor('mark');
-  const casedClass = classFor('cased');
+  const casedNotCaseIgnorableClass = classFor('casedNotCaseIgnorable');
   const caseIgnorableClass = classFor('caseIgnorable');
 
   candidateExpressions = {
     caseIgnorableClass,
-    casedClass,
+    casedNotCaseIgnorableClass,
+    // Unicode Final_Sigma: the scan skips case-ignorable characters in both
+    // directions and must then land on a character that is cased and not
+    // itself case-ignorable.
     finalSigma: new RegExp(
-      `(?<=${casedClass}${caseIgnorableClass}*)\\u03A3(?!${caseIgnorableClass}*${casedClass})`,
+      `(?<=${casedNotCaseIgnorableClass}${caseIgnorableClass}*)\\u03A3` +
+        `(?!${caseIgnorableClass}*${casedNotCaseIgnorableClass})`,
       'gu',
     ),
     latinClass,
@@ -334,6 +455,38 @@ export function deriveReplacements(
   return replacements;
 }
 
+/**
+ * Every simple lowercase mapping, derived by sweeping the scalar range: the
+ * pairs a PostgreSQL `translate()` can apply without consulting the server's
+ * collation, ctype or ICU build at all.
+ *
+ * All of them are one code point to one code point. U+0130 is the single
+ * exception in Unicode and is excluded here because the pipeline handles it as
+ * an enumerated replacement before this step.
+ */
+export function deriveLowercasePairs(): Readonly<{
+  from: string;
+  to: string;
+}> {
+  let from = '';
+  let to = '';
+
+  for (let codePoint = 0; codePoint <= MAX_CODE_POINT; codePoint += 1) {
+    if (codePoint >= SURROGATE_RANGE[0] && codePoint <= SURROGATE_RANGE[1]) {
+      continue;
+    }
+    const character = String.fromCodePoint(codePoint);
+    const lowered = character.toLowerCase();
+    if (lowered === character || [...lowered].length !== 1) {
+      continue;
+    }
+    from += character;
+    to += lowered;
+  }
+
+  return { from, to };
+}
+
 /** The candidate pipeline with its derived replacement table applied. */
 export function candidateNormalize(
   value: string,
@@ -361,7 +514,13 @@ export function candidateNormalize(
     .trim();
 }
 
-function sqlStringLiteral(value: string): string {
+/**
+ * A PostgreSQL string literal in pure ASCII. Every non-ASCII character, every
+ * quote and every backslash is emitted as a character-entry escape, so the
+ * literal survives any client encoding and nothing in a fixture can terminate
+ * the literal early.
+ */
+export function postgresStringLiteral(value: string): string {
   // An E'' literal keeps the generated SQL ASCII-only and independent of
   // standard_conforming_strings for the escapes it contains.
   const escaped = [...value]
@@ -376,85 +535,239 @@ function sqlStringLiteral(value: string): string {
 }
 
 /**
- * A candidate `search_normalize(text)` for review in SEARCH-02B.2. This is a
- * reference artifact, not a migration: it creates nothing here and is not
- * placed under `supabase/migrations/`.
+ * A double-quoted SQL identifier. Restricted to the shape collation and
+ * function names take here, so nothing generated can smuggle SQL through a
+ * name.
+ */
+function quoteIdentifier(name: string): string {
+  if (!/^[A-Za-z0-9_-]+$/u.test(name)) {
+    throw new Error(`Unsupported SQL identifier: ${name}`);
+  }
+  return `"${name}"`;
+}
+
+/**
+ * Which candidate variant to emit. Defaults reproduce the pipeline the parity
+ * corpus is generated against; the other combinations exist so the
+ * cross-runtime harness can measure what PostgreSQL's `lower()` does and does
+ * not do for itself, instead of assuming it.
+ */
+export type CandidateSqlOptions = Readonly<{
+  /** Function name, so variants can coexist in one disposable database. */
+  functionName?: string;
+  /**
+   * How to lowercase.
+   *
+   * - `collation` — PostgreSQL `lower()`, whose result depends on the
+   *   collation (and therefore on the server's ctype or ICU build).
+   * - `derived-table` — a `translate()` over every simple lowercase mapping
+   *   derived from the oracle's own Unicode tables, which removes the
+   *   collation and the server's case data from the pipeline entirely.
+   */
+  lowerStrategy?: 'collation' | 'derived-table';
+  /**
+   * Collation pinned on the `lower()` argument. `null` uses the database
+   * default, which makes the result depend on how the database was created.
+   * Ignored by the `derived-table` strategy.
+   */
+  lowerCollation?: string | null;
+  /** Emit the `Final_Sigma` pre-pass a per-character `lower()` cannot do. */
+  includeFinalSigma?: boolean;
+  /** Emit the U+0130 replacement a per-character `lower()` cannot do. */
+  includeDottedI?: boolean;
+}>;
+
+type ResolvedCandidateSqlOptions = Required<CandidateSqlOptions>;
+
+export const CANDIDATE_SQL_DEFAULTS: ResolvedCandidateSqlOptions = {
+  functionName: 'search_normalize',
+  lowerStrategy: 'collation',
+  lowerCollation: null,
+  includeFinalSigma: true,
+  includeDottedI: true,
+};
+
+/**
+ * The variant SEARCH-02B.2A recommends for the production migration, on the
+ * evidence in `docs/search-normalization-parity.md`:
+ *
+ * - lowercase through the derived mapping table, so the result cannot depend
+ *   on how the database was created (a Turkish collation demonstrably breaks
+ *   parity, and a non-Turkish one is an assumption rather than a guarantee);
+ * - keep both pre-passes, because the variant without them is the only one
+ *   that produced differences PostgreSQL's own Unicode data does not explain.
+ *
+ * The derived table costs roughly seven times more per value than `lower()`
+ * (`translate()` scans a 1,487-character mapping per character). That is
+ * measured, recorded in the report, and a decision SEARCH-02B.2B must confirm
+ * with the owner, because the retrieval design decides whether stored text is
+ * normalized per request at all.
+ */
+export const RECOMMENDED_CANDIDATE_OPTIONS: CandidateSqlOptions = {
+  lowerStrategy: 'derived-table',
+  includeFinalSigma: true,
+  includeDottedI: true,
+};
+
+type SqlStep = Readonly<{
+  name: string;
+  comment: string;
+  expression: (previous: string) => string;
+}>;
+
+/**
+ * A candidate normalizer for review in SEARCH-02B.2. This is a reference
+ * artifact, not a migration: it creates nothing here and is not placed under
+ * `supabase/migrations/`.
  */
 export function buildCandidateNormalizationSql(
   replacements: ReadonlyMap<string, string>,
+  options: CandidateSqlOptions = {},
 ): string {
-  const bracket = (name: OraclePropertyName) =>
+  const {
+    functionName,
+    includeDottedI,
+    includeFinalSigma,
+    lowerCollation,
+    lowerStrategy,
+  } = {
+    ...CANDIDATE_SQL_DEFAULTS,
+    ...options,
+  };
+
+  if (!/^[a-z_][a-z0-9_]*$/u.test(functionName)) {
+    throw new Error(`Unsupported function name: ${functionName}`);
+  }
+
+  const bracket = (name: OracleSetName) =>
     toPostgresBracketExpression(derivePropertyRanges(name));
 
-  const replacementChain = [...replacements].reduce(
-    (inner, [from, to]) =>
-      `replace(${inner}, ${sqlStringLiteral(from)}, ${sqlStringLiteral(to)})`,
-    'lowered.value',
-  );
+  const collate =
+    lowerCollation === null ? '' : ` collate ${quoteIdentifier(lowerCollation)}`;
+
+  const steps: SqlStep[] = [
+    {
+      name: 'nfkc',
+      comment: '1. compatibility composition',
+      expression: (previous) => `normalize(${previous}, NFKC)`,
+    },
+  ];
+
+  if (includeDottedI) {
+    steps.push({
+      name: 'dotted_i',
+      comment:
+        '2. the one Unicode code point whose lowercase form is two code points',
+      expression: (previous) =>
+        `replace(${previous}, ${postgresStringLiteral(DOTTED_CAPITAL_I)}, ${postgresStringLiteral(DOTTED_CAPITAL_I_LOWER)})`,
+    });
+  }
+
+  if (includeFinalSigma) {
+    steps.push({
+      name: 'final_sigma',
+      comment:
+        '3. context-sensitive lowercase of GREEK CAPITAL LETTER SIGMA, which a\n' +
+        '    --    per-character lower() cannot do. The scan skips case-ignorable\n' +
+        '    --    characters and must land on a cased, non-case-ignorable one.',
+      expression: (previous) => `regexp_replace(
+             ${previous},
+             '(?<=${bracket('casedNotCaseIgnorable')}${bracket('caseIgnorable')}*)\\u03A3(?!${bracket('caseIgnorable')}*${bracket('casedNotCaseIgnorable')})',
+             ${postgresStringLiteral('ς')},
+             'g'
+           )`,
+    });
+  }
+
+  if (lowerStrategy === 'derived-table') {
+    const pairs = deriveLowercasePairs();
+    steps.push({
+      name: 'lowered',
+      comment:
+        '4. lowercase through every simple mapping derived from the oracle, so\n' +
+        "    --    the server's collation, ctype and ICU case data are not consulted",
+      expression: (previous) =>
+        `translate(${previous}, ${postgresStringLiteral(pairs.from)}, ${postgresStringLiteral(pairs.to)})`,
+    });
+  } else {
+    steps.push({
+      name: 'lowered',
+      comment:
+        lowerCollation === null
+          ? '4. lowercase in the database default collation'
+          : '4. lowercase in a pinned collation, so the result does not depend on\n    --    how the database was created',
+      expression: (previous) => `lower(${previous}${collate})`,
+    });
+  }
+
+  steps.push({
+    name: 'replaced',
+    comment:
+      '5. derived single-character replacements (Russian yo and the\n' +
+      '    --    non-decomposing Latin letters), applied after lowercasing',
+    expression: (previous) =>
+      [...replacements].reduce(
+        (inner, [from, to]) =>
+          `replace(${inner}, ${postgresStringLiteral(from)}, ${postgresStringLiteral(to)})`,
+        previous,
+      ),
+  });
+
+  steps.push({
+    name: 'stripped',
+    comment:
+      '6-8. decompose, drop combining marks only where the preceding character\n' +
+      '    --      is Latin, recompose',
+    expression: (previous) => `normalize(
+             regexp_replace(
+               normalize(${previous}, NFD),
+               '(?<=${bracket('latin')})${bracket('mark')}+',
+               '',
+               'g'
+             ),
+             NFC
+           )`,
+  });
+
+  const body = steps
+    .map((step, index) => {
+      const previous = index === 0 ? 'value' : `${steps[index - 1]?.name}.value`;
+      const from = index === 0 ? '' : `\n    from ${steps[index - 1]?.name}`;
+      const opening = index === 0 ? '  with ' : '  ), ';
+      return `${opening}${step.name} as (\n    -- ${step.comment}\n    select ${step.expression(previous)} as value${from}`;
+    })
+    .join('\n');
+
+  const last = steps[steps.length - 1]?.name ?? 'nfkc';
+  const tag = `$${functionName}$`;
 
   return `-- CANDIDATE ONLY — generated by lib/__fixtures__/searchNormalizationSql.ts.
 -- Not a migration: see docs/search-normalization-parity.md before applying.
 -- Mirrors lib/expenseSearch.ts normalizeSearchText step for step, in order.
-create or replace function search_normalize(value text)
+create or replace function ${functionName}(value text)
 returns text
 language sql
 immutable
 strict
 parallel safe
 set search_path = pg_catalog, pg_temp
-as $search_normalize$
-  with nfkc as (
-    -- 1. compatibility composition
-    select normalize(value, NFKC) as value
-  ), dotted_i as (
-    -- 2. the one Unicode code point whose lowercase form is two code points
-    select replace(value, ${sqlStringLiteral(DOTTED_CAPITAL_I)}, ${sqlStringLiteral(DOTTED_CAPITAL_I_LOWER)}) as value
-    from nfkc
-  ), final_sigma as (
-    -- 3. context-sensitive lowercase of GREEK CAPITAL LETTER SIGMA, which
-    --    lower() cannot do: Final_Sigma needs the surrounding characters
-    select regexp_replace(
-             value,
-             '(?<=${bracket('cased')}${bracket('caseIgnorable')}*)\\u03A3(?!${bracket('caseIgnorable')}*${bracket('cased')})',
-             ${sqlStringLiteral('ς')},
-             'g'
-           ) as value
-    from dotted_i
-  ), lowered as (
-    -- 4. per-character lowercase
-    select lower(value) as value from final_sigma
-  ), replaced as (
-    -- 5. derived single-character replacements (Russian yo and the
-    --    non-decomposing Latin letters), applied after lowercasing
-    select ${replacementChain} as value from lowered
-  ), stripped as (
-    -- 6-8. decompose, drop combining marks only where the preceding character
-    --      is Latin, recompose
-    select normalize(
-             regexp_replace(
-               normalize(value, NFD),
-               '(?<=${bracket('latin')})${bracket('mark')}+',
-               '',
-               'g'
-             ),
-             NFC
-           ) as value
-    from replaced
+as ${tag}
+${body}
   )
   -- 9-10. punctuation/symbol runs become a space; collapse and trim
   --       ECMAScript whitespace
   select btrim(
            regexp_replace(
-             regexp_replace(value, '${bracket('punctuationOrSymbol')}+', ' ', 'g'),
+             regexp_replace(${last}.value, '${bracket('punctuationOrSymbol')}+', ' ', 'g'),
              '${bracket('whitespace')}+',
              ' ',
              'g'
            ),
            ' '
          )
-  from stripped
-$search_normalize$;
+  from ${last}
+${tag};
 
-revoke all on function search_normalize(text) from public;
+revoke all on function ${functionName}(text) from public;
 `;
 }

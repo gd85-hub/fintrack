@@ -1,9 +1,17 @@
 /**
- * SEARCH-02B.1 — search normalization parity tooling.
+ * SEARCH-02B.1 / 02B.2A — search normalization parity tooling (JavaScript side).
  *
  *   node scripts/search-parity.mjs            # full-sweep compatibility report
  *   node scripts/search-parity.mjs --write    # regenerate the expected fixtures
  *   node scripts/search-parity.mjs --sql      # print the candidate SQL
+ *
+ * The report mode exits **non-zero** when anything mismatches, so a failed
+ * sweep cannot be mistaken for success by a human or by CI.
+ *
+ * This compares the oracle against a JavaScript *model* of the candidate.
+ * Cross-runtime evidence comes from scripts/search-parity-postgres.mjs, which
+ * executes the generated SQL in a real PostgreSQL server; a model is not
+ * evidence of PostgreSQL behaviour.
  *
  * Deterministic: every number and artifact below is derived by running the
  * behavioural oracle (lib/expenseSearch.ts) and probing the same Unicode tables
@@ -37,27 +45,22 @@ const sqlModule = await import(
 const {
   MATCHING_FIXTURES,
   NORMALIZATION_FIXTURES,
+  UNICODE_VERSION_SENSITIVE,
   oracleMatchIds,
   oracleNormalize,
 } = corpus;
 const {
   MAX_CODE_POINT,
+  ORACLE_SET_NAMES,
   SURROGATE_RANGE,
   buildCandidateNormalizationSql,
   candidateNormalize,
+  casedAndCaseIgnorableCodePoints,
+  contextualProbeStrings,
   derivePropertyRanges,
   deriveReplacements,
   toPostgresBracketExpression,
 } = sqlModule;
-
-const PROPERTY_NAMES = [
-  'latin',
-  'mark',
-  'punctuationOrSymbol',
-  'whitespace',
-  'cased',
-  'caseIgnorable',
-];
 
 const replacements = deriveReplacements(oracleNormalize);
 
@@ -70,7 +73,7 @@ function environment() {
 }
 
 function propertyStats() {
-  return PROPERTY_NAMES.map((name) => {
+  return ORACLE_SET_NAMES.map((name) => {
     const ranges = derivePropertyRanges(name);
     return {
       name,
@@ -102,8 +105,37 @@ function fullSweep() {
   return { checked, mismatches };
 }
 
+/**
+ * Multi-character contexts, oracle versus candidate. A single-code-point sweep
+ * cannot see Final_Sigma or the Latin-base mark rule, which both depend on a
+ * character's neighbours.
+ */
+function contextualSweep() {
+  const mismatches = [];
+  const probes = contextualProbeStrings();
+
+  for (const { label, value } of probes) {
+    const expected = oracleNormalize(value);
+    const actual = candidateNormalize(value, replacements);
+    if (actual !== expected) {
+      mismatches.push({ label, value, expected, actual });
+    }
+  }
+
+  return { checked: probes.length, mismatches };
+}
+
 function literal(value) {
   return JSON.stringify(value);
+}
+
+function describe(value) {
+  return [...value]
+    .map((character) => {
+      const codePoint = character.codePointAt(0) ?? 0;
+      return `U+${codePoint.toString(16).toUpperCase().padStart(4, '0')}`;
+    })
+    .join(' ');
 }
 
 function generatedFixtures() {
@@ -141,6 +173,17 @@ function generatedFixtures() {
     ),
     '};',
     '',
+    '/**',
+    ' * Normalized output for the recent-Unicode canaries. Gated on the',
+    ' * JavaScript side; reported informationally cross-runtime, because a server',
+    ' * with older Unicode data legitimately differs.',
+    ' */',
+    'export const VERSION_SENSITIVE_EXPECTED: Readonly<Record<string, string>> = {',
+    ...UNICODE_VERSION_SENSITIVE.map(
+      ({ label, input }) => `  ${literal(label)}: ${literal(oracleNormalize(input))},`,
+    ),
+    '};',
+    '',
     '/** Matching expense ids per matching fixture label, in oracle order. */',
     'export const MATCHING_EXPECTED: Readonly<',
     '  Record<string, readonly string[]>',
@@ -169,6 +212,18 @@ function generatedFixtures() {
     ),
     '};',
     '',
+    '/**',
+    ' * Informational: sizes of the derived probe sets. A change here means the',
+    ' * Unicode tables moved under the corpus, so expectations need regenerating',
+    ' * rather than the assertion relaxing.',
+    ' */',
+    'export const PROBE_COUNTS: Readonly<Record<string, number>> = {',
+    `  casedAndCaseIgnorable: ${casedAndCaseIgnorableCodePoints().length},`,
+    `  simpleLowercaseMappings: ${[...sqlModule.deriveLowercasePairs().from].length},`,
+    `  codePointProbes: ${sqlModule.parityProbeCodePoints().length},`,
+    `  contextualProbes: ${contextualProbeStrings().length},`,
+    '};',
+    '',
   ];
 
   return `${lines.join('\n')}`;
@@ -184,7 +239,15 @@ if (mode === '--write') {
   writeFileSync(target, generatedFixtures(), 'utf8');
   console.log(`wrote ${path.relative(repoRoot, target)}`);
 } else if (mode === '--sql') {
-  process.stdout.write(buildCandidateNormalizationSql(replacements));
+  // The variant SEARCH-02B.2A recommends, not the bare default: see
+  // docs/search-normalization-parity.md. scripts/search-parity-postgres.mjs
+  // --sql-only prints every variant the cross-runtime harness compares.
+  process.stdout.write(
+    buildCandidateNormalizationSql(
+      replacements,
+      sqlModule.RECOMMENDED_CANDIDATE_OPTIONS,
+    ),
+  );
 } else {
   const env = environment();
   console.log('environment');
@@ -208,9 +271,14 @@ if (mode === '--write') {
     console.log(`  U+${code} ${literal(from)} -> ${literal(to)}`);
   }
   console.log('');
+  console.log(
+    `cased and case-ignorable code points: ${casedAndCaseIgnorableCodePoints().length}`,
+  );
+  console.log('');
+
   const sweep = fullSweep();
   console.log(
-    `full code-point sweep: checked=${sweep.checked} mismatches=${sweep.mismatches.length}`,
+    `scalar code-point sweep: checked=${sweep.checked} mismatches=${sweep.mismatches.length}`,
   );
   for (const mismatch of sweep.mismatches.slice(0, 20)) {
     const code = mismatch.codePoint
@@ -222,11 +290,41 @@ if (mode === '--write') {
     );
   }
   console.log('');
+
+  const contextual = contextualSweep();
+  console.log(
+    `multi-character contextual sweep: checked=${contextual.checked}` +
+      ` mismatches=${contextual.mismatches.length}`,
+  );
+  for (const mismatch of contextual.mismatches.slice(0, 20)) {
+    console.log(
+      `  ${mismatch.label} input=[${describe(mismatch.value)}]` +
+        ` oracle=[${describe(mismatch.expected)}]` +
+        ` candidate=[${describe(mismatch.actual)}]`,
+    );
+  }
+  console.log('');
+
   console.log(
     `candidate SQL bytes: ${Buffer.byteLength(buildCandidateNormalizationSql(replacements), 'utf8')}`,
   );
   console.log(
     `normalization fixtures: ${NORMALIZATION_FIXTURES.length}` +
-      `  matching fixtures: ${MATCHING_FIXTURES.length}`,
+      `  matching fixtures: ${MATCHING_FIXTURES.length}` +
+      `  version-sensitive: ${UNICODE_VERSION_SENSITIVE.length}`,
   );
+  console.log('');
+
+  const failures = sweep.mismatches.length + contextual.mismatches.length;
+  if (failures > 0) {
+    console.error(
+      `FAIL: ${failures} mismatch(es) between the oracle and the candidate model.`,
+    );
+    process.exitCode = 1;
+  } else {
+    console.log('OK: no mismatch between the oracle and the candidate model.');
+    console.log(
+      'This is JavaScript-side evidence only — run scripts/search-parity-postgres.mjs for cross-runtime proof.',
+    );
+  }
 }

@@ -1,25 +1,38 @@
 import { describe, expect, jest, test } from '@jest/globals';
 
 import {
+  MATCHING_EXPENSES,
+  MATCHING_FIELDS,
   MATCHING_FIXTURES,
   NORMALIZATION_FIXTURES,
+  UNICODE_VERSION_SENSITIVE,
   UNREPRESENTABLE_IN_POSTGRES,
   oracleMatchIds,
   oracleNormalize,
+  oracleSearchableText,
 } from '../__fixtures__/searchParityCorpus';
 import {
   DERIVED_REPLACEMENTS,
   MATCHING_EXPECTED,
   NORMALIZATION_EXPECTED,
+  PROBE_COUNTS,
   PROPERTY_RANGE_COUNTS,
+  VERSION_SENSITIVE_EXPECTED,
 } from '../__fixtures__/searchParityExpected.generated';
 import {
+  CONTEXT_TEMPLATES,
+  DOTTED_CAPITAL_I,
   MAX_CODE_POINT,
   ORACLE_PATTERNS,
-  ORACLE_PROPERTY_NAMES,
+  ORACLE_SET_NAMES,
+  ORACLE_SET_TESTS,
+  RECOMMENDED_CANDIDATE_OPTIONS,
   SURROGATE_RANGE,
   buildCandidateNormalizationSql,
   candidateNormalize,
+  casedAndCaseIgnorableCodePoints,
+  contextualProbeStrings,
+  deriveLowercasePairs,
   derivePropertyRanges,
   parityProbeCodePoints,
   postgresCharacterEntry,
@@ -65,7 +78,7 @@ function parseBracketExpression(expression: string): CodePointRange[] {
 }
 
 describe('derived Unicode character sets', () => {
-  test.each(ORACLE_PROPERTY_NAMES)(
+  test.each(ORACLE_SET_NAMES)(
     '%s ranges are ascending, disjoint, non-adjacent and in range',
     (name) => {
       const ranges = derivePropertyRanges(name);
@@ -84,7 +97,7 @@ describe('derived Unicode character sets', () => {
   );
 
   test('no derived range intersects the surrogate block', () => {
-    for (const name of ORACLE_PROPERTY_NAMES) {
+    for (const name of ORACLE_SET_NAMES) {
       for (const [start, end] of derivePropertyRanges(name)) {
         expect(end < SURROGATE_RANGE[0] || start > SURROGATE_RANGE[1]).toBe(
           true,
@@ -94,7 +107,7 @@ describe('derived Unicode character sets', () => {
   });
 
   test('derivation is deterministic and matches the recorded range counts', () => {
-    for (const name of ORACLE_PROPERTY_NAMES) {
+    for (const name of ORACLE_SET_NAMES) {
       const first = derivePropertyRanges(name);
       const second = derivePropertyRanges(name);
       expect(second).toEqual(first);
@@ -103,7 +116,7 @@ describe('derived Unicode character sets', () => {
   });
 
   test('emitted bracket expressions are ASCII-only and round-trip exactly', () => {
-    for (const name of ORACLE_PROPERTY_NAMES) {
+    for (const name of ORACLE_SET_NAMES) {
       const ranges = derivePropertyRanges(name);
       const expression = toPostgresBracketExpression(ranges);
 
@@ -128,7 +141,7 @@ describe('derived Unicode character sets', () => {
     const probes = parityProbeCodePoints();
     expect(probes.length).toBeGreaterThan(20_000);
 
-    for (const name of ORACLE_PROPERTY_NAMES) {
+    for (const name of ORACLE_SET_NAMES) {
       // Expanded once: every derived set is small (at most ~9.5k members), so
       // membership is O(1) and the probe loop stays fast.
       const members = new Set<number>();
@@ -138,13 +151,10 @@ describe('derived Unicode character sets', () => {
         }
       }
 
-      const pattern = ORACLE_PATTERNS[name];
+      const isMember = ORACLE_SET_TESTS[name];
       const mismatches: string[] = [];
       for (const codePoint of probes) {
-        if (
-          members.has(codePoint) !==
-          pattern.test(String.fromCodePoint(codePoint))
-        ) {
+        if (members.has(codePoint) !== isMember(String.fromCodePoint(codePoint))) {
           mismatches.push(
             `${name} U+${codePoint.toString(16).toUpperCase().padStart(4, '0')}`,
           );
@@ -153,6 +163,149 @@ describe('derived Unicode character sets', () => {
       expect(mismatches).toEqual([]);
     }
   });
+
+  test('casedNotCaseIgnorable is exactly cased minus case-ignorable', () => {
+    const difference = derivePropertyRanges('casedNotCaseIgnorable');
+    const members = new Set<number>();
+    for (const [start, end] of difference) {
+      for (let codePoint = start; codePoint <= end; codePoint += 1) {
+        members.add(codePoint);
+      }
+    }
+
+    const overlap = casedAndCaseIgnorableCodePoints();
+    expect(overlap.length).toBe(PROBE_COUNTS.casedAndCaseIgnorable);
+    expect(overlap.length).toBeGreaterThan(0);
+    // U+0345 COMBINING GREEK YPOGEGRAMMENI is the counterexample from review.
+    expect(overlap).toContain(0x0345);
+
+    for (const codePoint of overlap) {
+      expect(members.has(codePoint)).toBe(false);
+    }
+    for (const codePoint of parityProbeCodePoints()) {
+      const character = String.fromCodePoint(codePoint);
+      expect(members.has(codePoint)).toBe(
+        ORACLE_PATTERNS.cased.test(character) &&
+          !ORACLE_PATTERNS.caseIgnorable.test(character),
+      );
+    }
+  });
+});
+
+describe('Final_Sigma context (SEARCH-02B.2A correction)', () => {
+  /** The superseded context: `Cased Case_Ignorable*` on both sides. */
+  const supersededPattern = (() => {
+    const classOf = (name: 'cased' | 'caseIgnorable') =>
+      derivePropertyRanges(name)
+        .map(([start, end]) =>
+          start === end
+            ? `\\u{${start.toString(16)}}`
+            : `\\u{${start.toString(16)}}-\\u{${end.toString(16)}}`,
+        )
+        .join('');
+    const cased = `[${classOf('cased')}]`;
+    const ignorable = `[${classOf('caseIgnorable')}]`;
+    return new RegExp(
+      `(?<=${cased}${ignorable}*)\\u03A3(?!${ignorable}*${cased})`,
+      'gu',
+    );
+  })();
+
+  function supersededSigma(value: string): string {
+    return [...value.replace(supersededPattern, 'ς')]
+      .map((character) => character.toLowerCase())
+      .join('');
+  }
+
+  const counterexamples = [
+    { label: 'ypogegrammeni before sigma', input: 'ͅΣ' },
+    { label: 'ypogegrammeni after sigma', input: 'AΣͅ' },
+  ] as const;
+
+  test.each(counterexamples)(
+    'the candidate reproduces the oracle for $label',
+    ({ input }) => {
+      expect(candidateNormalize(input, replacements)).toBe(
+        oracleNormalize(input),
+      );
+    },
+  );
+
+  test.each(counterexamples)(
+    'the superseded Cased-only context still mis-cases $label',
+    ({ input }) => {
+      // Pins the defect: a revert to the Cased-only context fails here instead
+      // of silently changing search results.
+      expect(supersededSigma(input)).not.toBe(oracleNormalize(input));
+    },
+  );
+
+  test('the superseded context fails for every both-cased-and-ignorable character', () => {
+    const failures: string[] = [];
+    for (const codePoint of casedAndCaseIgnorableCodePoints()) {
+      const input = `${String.fromCodePoint(codePoint)}Σ`;
+      if (supersededSigma(input) !== oracleNormalize(input)) {
+        failures.push(`U+${codePoint.toString(16).toUpperCase()}`);
+      }
+    }
+    // Every one of them is a genuine counterexample for the before-context.
+    expect(failures.length).toBe(PROBE_COUNTS.casedAndCaseIgnorable);
+  });
+});
+
+describe('multi-character contextual parity', () => {
+  test('the probe set is deterministic and covers every context', () => {
+    const probes = contextualProbeStrings();
+    expect(probes.length).toBe(PROBE_COUNTS.contextualProbes);
+    expect(probes).toEqual(contextualProbeStrings());
+    expect(new Set(probes.map(({ label }) => label)).size).toBe(probes.length);
+
+    for (const template of CONTEXT_TEMPLATES) {
+      expect(
+        probes.some(({ label }) => label.startsWith(`${template.label}:`)),
+      ).toBe(true);
+    }
+    // Representable in PostgreSQL text, so the same set replays cross-runtime.
+    for (const { value } of probes) {
+      expect(value).not.toContain('\u0000');
+      // With the u flag a surrogate pair is one code point, so this matches
+      // only an unpaired surrogate — which PostgreSQL text cannot hold.
+      expect(value).not.toMatch(/[\ud800-\udfff]/u);
+    }
+  });
+
+  test('candidate matches the oracle in every probed context', () => {
+    const mismatches: string[] = [];
+    for (const { label, value } of contextualProbeStrings()) {
+      if (candidateNormalize(value, replacements) !== oracleNormalize(value)) {
+        mismatches.push(label);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+});
+
+describe('recent-Unicode canaries', () => {
+  test('every canary has exactly one recorded expectation', () => {
+    const labels = UNICODE_VERSION_SENSITIVE.map(({ label }) => label);
+    expect(labels.length).toBeGreaterThan(0);
+    expect(Object.keys(VERSION_SENSITIVE_EXPECTED).sort()).toEqual(
+      [...labels].sort(),
+    );
+  });
+
+  test.each(UNICODE_VERSION_SENSITIVE)(
+    'oracle and candidate agree for $label',
+    ({ label, input }) => {
+      // Gated here, where both sides share one Unicode table; cross-runtime
+      // these are informational, because an older server build differs
+      // legitimately.
+      expect(oracleNormalize(input)).toBe(VERSION_SENSITIVE_EXPECTED[label]);
+      expect(candidateNormalize(input, replacements)).toBe(
+        VERSION_SENSITIVE_EXPECTED[label],
+      );
+    },
+  );
 });
 
 describe('derived replacement table', () => {
@@ -262,7 +415,7 @@ describe('matching parity', () => {
   test('blank and whitespace-only queries still return every record', () => {
     // The local matcher's documented behaviour. The future RPC must NOT ship
     // this to the server: that is a transport contract, not a matcher change.
-    expect(MATCHING_EXPECTED.blank).toHaveLength(6);
+    expect(MATCHING_EXPECTED.blank).toHaveLength(MATCHING_EXPENSES.length);
     expect(MATCHING_EXPECTED['whitespace-only']).toEqual(
       MATCHING_EXPECTED.blank,
     );
@@ -270,6 +423,28 @@ describe('matching parity', () => {
 
   test('a query that normalizes to empty matches nothing', () => {
     expect(MATCHING_EXPECTED['normalizes-to-empty']).toEqual([]);
+  });
+
+  test('the shared field list is exactly what the oracle normalizes and joins', () => {
+    expect(MATCHING_FIELDS).toHaveLength(6);
+    for (const { field } of MATCHING_FIELDS) {
+      // Only this field carries the marker, so a field missing from the list
+      // (or added to it) changes the result here.
+      expect(oracleSearchableText({ id: 'field-probe', description: '', [field]: 'zzmarker' })).toBe(
+        'zzmarker',
+      );
+    }
+    // The join is one space between non-empty fields, so no token spans a
+    // field boundary.
+    expect(
+      oracleSearchableText({
+        id: 'join-probe',
+        description: 'alfa',
+        rawName: null,
+        merchantName: '',
+        note: 'beta',
+      }),
+    ).toBe('alfa beta');
   });
 
   test('tokens are never combined across different records', () => {
@@ -306,5 +481,125 @@ describe('candidate SQL artifact', () => {
     expect(/^[\x09\x0a\x20-\x7e]+$/u.test(
       buildCandidateNormalizationSql(replacements).replace(/—/gu, '-'),
     )).toBe(true);
+  });
+
+  test('qualifies every column reference so none is ambiguous with the parameter', () => {
+    // The function parameter is also called `value`; an unqualified `value` in
+    // a select with a FROM clause is ambiguous and PostgreSQL refuses to
+    // create the function. Only the first step may use the bare parameter.
+    const sql = buildCandidateNormalizationSql(replacements);
+    const selectsWithFrom = sql
+      .split('\n')
+      .filter((line) => /^\s+select /u.test(line) && !line.includes('normalize(value, NFKC)'));
+    expect(selectsWithFrom.length).toBeGreaterThan(0);
+    for (const line of selectsWithFrom) {
+      expect(line).not.toMatch(/[^.\w]value[^.\w]/u);
+    }
+  });
+
+  test('uses the Final_Sigma context that skips case-ignorable characters', () => {
+    const sql = buildCandidateNormalizationSql(replacements);
+    const sigma = sql
+      .split('\n')
+      .find((line) => line.includes('\\u03A3'));
+    expect(sigma).toBeDefined();
+    const casedNotIgnorable = toPostgresBracketExpression(
+      derivePropertyRanges('casedNotCaseIgnorable'),
+    );
+    const caseIgnorable = toPostgresBracketExpression(
+      derivePropertyRanges('caseIgnorable'),
+    );
+    expect(sigma).toContain(`(?<=${casedNotIgnorable}${caseIgnorable}*)`);
+    expect(sigma).toContain(`(?!${caseIgnorable}*${casedNotIgnorable})`);
+    // The superseded context used the full Cased set as the terminal class.
+    const cased = toPostgresBracketExpression(derivePropertyRanges('cased'));
+    expect(sigma).not.toContain(`(?<=${cased}${caseIgnorable}*)`);
+  });
+
+  test('emits the variants the cross-runtime harness compares', () => {
+    const pinned = buildCandidateNormalizationSql(replacements, {
+      functionName: 'search_normalize_icu',
+      lowerCollation: 'und-x-icu',
+    });
+    expect(pinned).toContain(
+      'create or replace function search_normalize_icu(value text)',
+    );
+    expect(pinned).toContain('lower(final_sigma.value collate "und-x-icu")');
+    expect(pinned).toContain(
+      'revoke all on function search_normalize_icu(text) from public',
+    );
+
+    const simpler = buildCandidateNormalizationSql(replacements, {
+      functionName: 'search_normalize_plain',
+      lowerCollation: 'und-x-icu',
+      includeFinalSigma: false,
+      includeDottedI: false,
+    });
+    expect(simpler).not.toContain('\\u03A3');
+    expect(simpler).toContain('lower(nfkc.value collate "und-x-icu")');
+    // Dropping the optional steps must not break the chain.
+    expect(simpler).toContain('from stripped');
+  });
+
+  test('can lowercase through a derived mapping table instead of a collation', () => {
+    const pairs = deriveLowercasePairs();
+    const from = [...pairs.from];
+    const to = [...pairs.to];
+
+    expect(from.length).toBe(PROBE_COUNTS.simpleLowercaseMappings);
+    expect(to.length).toBe(from.length);
+    // translate() is one code point to one code point and takes the first
+    // occurrence, so a duplicate source character would silently shadow.
+    expect(new Set(from).size).toBe(from.length);
+    for (let index = 0; index < from.length; index += 1) {
+      expect(to[index]).toBe(from[index]?.toLowerCase());
+    }
+    // The one multi-code-point mapping stays an enumerated replacement.
+    expect(pairs.from).not.toContain(DOTTED_CAPITAL_I);
+
+    const sql = buildCandidateNormalizationSql(replacements, {
+      functionName: 'search_normalize_derived_case',
+      lowerStrategy: 'derived-table',
+    });
+    expect(sql).toContain('translate(final_sigma.value');
+    // No collation, ctype or ICU case data is consulted by this variant.
+    // Comments are excluded: they still describe what lower() cannot do.
+    const executable = sql
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('--'))
+      .join('\n');
+    expect(executable).not.toContain('lower(');
+    expect(executable).not.toContain('collate');
+    expect(sql).toContain('from stripped');
+  });
+
+  test('the recommended options are the deterministic-lowercase variant with both pre-passes', () => {
+    // The recommendation rests on the cross-runtime evidence: the variant
+    // without the pre-passes was the only one to produce differences the
+    // server's own Unicode data does not explain.
+    expect(RECOMMENDED_CANDIDATE_OPTIONS.lowerStrategy).toBe('derived-table');
+    expect(RECOMMENDED_CANDIDATE_OPTIONS.includeFinalSigma).toBe(true);
+    expect(RECOMMENDED_CANDIDATE_OPTIONS.includeDottedI).toBe(true);
+
+    const sql = buildCandidateNormalizationSql(
+      replacements,
+      RECOMMENDED_CANDIDATE_OPTIONS,
+    );
+    expect(sql).toContain('translate(final_sigma.value');
+    expect(sql).toContain('\\u03A3');
+    expect(sql).toContain('set search_path = pg_catalog, pg_temp');
+  });
+
+  test('refuses names that could smuggle SQL', () => {
+    expect(() =>
+      buildCandidateNormalizationSql(replacements, {
+        functionName: 'bad name',
+      }),
+    ).toThrow(/function name/iu);
+    expect(() =>
+      buildCandidateNormalizationSql(replacements, {
+        lowerCollation: 'und"; drop table t; --',
+      }),
+    ).toThrow(/identifier/iu);
   });
 });

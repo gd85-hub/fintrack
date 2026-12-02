@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      full_sweep:
+        description: >-
+          Also sweep every PostgreSQL-representable scalar code point through
+          the server (slow; not part of the routine gate).
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,3 +44,52 @@ jobs:
 
       - name: Run tests
         run: npm run test:ci
+
+  # Cross-runtime gate for the server-side search normalizer (SEARCH-02B.2A).
+  # A disposable service container only: no production database, no production
+  # credentials, no service-role key, synthetic data, and no migration is
+  # applied anywhere. The deployed PostgreSQL major version is not recorded in
+  # this repository, so these versions are a test baseline rather than proof of
+  # production equivalence.
+  postgres-parity:
+    name: Search normalization parity (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['15', '17']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: parity
+          POSTGRES_INITDB_ARGS: --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Record the client version
+        run: psql --version
+
+      - name: Compare PostgreSQL with the JavaScript oracle
+        # The harness needs no application dependency: it imports the oracle
+        # and the corpus directly and talks to the server through psql.
+        run: >-
+          node scripts/search-parity-postgres.mjs
+          ${{ (github.event_name == 'workflow_dispatch' && inputs.full_sweep) && '--full-sweep' || '--perf' }}
+        env:
+          PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
