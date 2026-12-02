@@ -34,7 +34,13 @@ _Обновлено: 2026-12-02 · автор витка: Claude · задача
 
 ## Состояние origin/main
 
-Baseline `a0e60cf1e8f834033b842b4cd4dd18c67ab2c6de` (SEARCH-02B.1). Один атомарный commit `test(search): verify normalization parity against PostgreSQL`; затронуты `.github/workflows/ci.yml`, `lib/__fixtures__/searchNormalizationSql.ts`, `lib/__fixtures__/searchParityCorpus.ts`, `lib/__fixtures__/searchParityExpected.generated.ts`, `lib/__tests__/searchNormalizationParity.test.ts`, `scripts/search-parity.mjs`, `scripts/search-parity-postgres.mjs` (новый), `docs/search-normalization-parity.md`, `BACKLOG.md`, `HANDOFF.md`. Продакшн-код приложения, схема, RLS, миграции, зависимости и i18n не менялись. Тесты: 63 suite / 1381 тест.
+Baseline `a0e60cf1e8f834033b842b4cd4dd18c67ab2c6de` (SEARCH-02B.1). Виток лёг тремя коммитами; head — последний из них, в нём же сделана эта запись:
+
+1. `5fb7d5683a81b6d14165d601bbe344a3215002ff` — `test(search): verify normalization parity against PostgreSQL`, вся работа витка; затронуты `.github/workflows/ci.yml`, `lib/__fixtures__/searchNormalizationSql.ts`, `lib/__fixtures__/searchParityCorpus.ts`, `lib/__fixtures__/searchParityExpected.generated.ts`, `lib/__tests__/searchNormalizationParity.test.ts`, `scripts/search-parity.mjs`, `scripts/search-parity-postgres.mjs` (новый), `docs/search-normalization-parity.md`, `BACKLOG.md`, `HANDOFF.md`.
+2. `140ab7fda03d6ab5e613aacb31e7f6486b599ff0` — `docs(search): correct the parity report's performance comparison`, только `docs/search-normalization-parity.md`: снято неподтверждённое утверждение «PG 15 на 1,8–2× медленнее 17». Версии измеряются разными job на разных shared runner, и прогон в `main` дал PG 15 **быстрее** 17 на той же нагрузке (9,93 мс против 12,3 мс при 6,96 мс у 17 в прогоне, который приводит таблица). Переносимы только порядок и соотношение между вариантами; таблица помечена как один job PostgreSQL 17. Измерения, кандидат, тесты и гейт не менялись.
+3. Этот коммит — только `HANDOFF.md`: актуализирована эта секция (в первой версии она говорила «один атомарный commit» и не называла head).
+
+Продакшн-код приложения, схема, RLS, миграции, зависимости и i18n не менялись. Тесты: 63 suite / 1381 тест. CI на обоих коммитах зелёный: `typecheck`/Jest + `postgres-parity` на PostgreSQL 15 и 17.
 
 ## Следующий шаг
 
