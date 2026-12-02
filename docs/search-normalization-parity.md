@@ -248,7 +248,7 @@ A non-Turkish locale is therefore an assumption, not a guarantee. The pinned
 Server-side milliseconds from `clock_timestamp()` inside one `DO` block, so
 process startup and transport are excluded; a trivial `psql` round trip is
 27–37 ms by comparison, and SQL generation in Node takes 1–2 ms (45–89 ms for
-the derived table).
+the derived table). The table below is one PostgreSQL 17 job.
 
 | Workload | `search_normalize` | `search_normalize_icu` | `search_normalize_derived_case` |
 | --- | --- | --- | --- |
@@ -259,9 +259,13 @@ the derived table).
 | Mixed multilingual ×1,000 | 9.74 ms (0.010 ms/row) | 10.4 ms | 85.4 ms (0.085 ms/row) |
 | Longer notes ×1,000 (~340 characters) | 82.6 ms (0.083 ms/row) | 83.9 ms | 1,521 ms (1.52 ms/row) |
 
-PostgreSQL 15 is 1.8–2× slower than 17 on the same workloads (for example
-13.5 ms versus 6.96 ms for short descriptions ×1,000), and the ordering between
-variants is identical.
+**No version-to-version comparison can be drawn from these numbers.** The two
+servers run as separate CI jobs on separate shared runners, and absolute
+figures move by up to ~2× between runs of the same job: short descriptions
+×1,000 took 6.96 ms in the PostgreSQL 17 job above and 12.3 ms in a later run,
+where the PostgreSQL 15 job of that same run measured 9.93 ms. What is stable
+across every run is the **ordering and the ratio between variants**, which is
+what the table is for.
 
 Two things follow, and both matter to SEARCH-02B.2B:
 
