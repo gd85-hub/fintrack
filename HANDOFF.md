@@ -1,64 +1,41 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-12-03 · автор витка: Claude · задача: SEARCH-02B.2C_
+_Обновлено: 2026-12-04 · автор витка: Codex · задача: SEARCH-02C_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-Фундамент базы для поиска по всей истории **написан и проверен исполнением**: `supabase/migrations/20261203000000_search_normalization_v1.sql` создаёт версионированный `public.search_normalize_v1(text)` и шесть stored generated columns, а CI применяет **реальную цепочку миграций** и сам закоммиченный файл в одноразовых PostgreSQL 15 и 17, под реальными ролями и с активным RLS. **К развёрнутой базе миграция не применялась** — это решение владельца, см. рунбук `docs/search-normalization-migration.md`.
+SEARCH-02A–02C реализуют утверждённый серверный фундамент поиска по всей истории: версионированная STORED-нормализация и read-only RPC с complete-purchase keyset pagination. Обе миграции существуют только в репозитории и disposable PostgreSQL verification; к развёрнутой базе они **не применялись**, приложение RPC пока не вызывает. SEARCH-01 остаётся `Done*`; DUP contributions, BUG-5, остаток BUG-15, FX-LATEST-01 и REPORTS-02.3 сохранены.
 
-Три состояния, которые нельзя смешивать: **миграция закоммичена** — да; **проверена в CI** — да, на каждый push; **применена к развёрнутой базе** — нет.
+## Только что сделано
 
-Ранее: SEARCH-02A — аудит; 02B.0 — `BUG-16`; 02B.1 — фундамент паритета на стороне JS; 02B.2A — кросс-рантайм паритет нормализации; 02B.2B — архитектура хранения (подход A, измерения). Поиск по месяцу (SEARCH-01A…01E) принят на уровне кода и автотестов; SEARCH-01 — `✅ Done*`. BUG-15A/B закрыты, остаток `BUG-15` открыт. DUP-01…DUP-02B.3, BUG-5, REPORTS-02.3, `FX-LATEST-01` сохранены. Merge в `main` не доказывает deploy.
-
-## Принятые решения (зафиксированы)
-
-1. **Подход C** — server-side read-only PostgreSQL RPC с keyset-пагинацией по day-qualified purchase-группам.
-2. **Нормализатор** — derived-table lowercase + оба pre-pass, **версионированный по имени**: `public.search_normalize_v1`. Менять его тело на месте запрещено (stored-колонки не пересчитываются); политика меняется только через v2 + перестроение.
-3. **Хранение** — шесть stored generated columns в исходных таблицах; проекция на расход отклонена. Полевой join — `concat_ws(' ', nullif(<поле>_norm, ''), …)` в порядке `MATCHING_FIELDS`.
-4. **Привилегии нормализатора** — `revoke all … from public`, `execute` для `authenticated` и `service_role` (generated-колонка вычисляется от имени пишущей роли). Это **не** контракт будущего RPC, у него будет только `authenticated`.
-5. **Откат выключает** поиск по всей истории, а не деградирует в нормализацию на каждый запрос.
-6. **Имена категорий остаются raw-only** в обоих scope до provenance-safe решения `BUG-5`.
-7. **Применение миграции** к развёрнутой базе — отдельное решение и верификация владельца; deployed-версия PostgreSQL и сборка ICU — вход от владельца.
-
-## Только что сделано (SEARCH-02B.2C)
-
-- **Миграция** `20261203000000_search_normalization_v1.sql`: `create function` (не `create or replace`) `public.search_normalize_v1(text)` — `immutable`, `strict`, `security invoker`, `parallel safe`, `set search_path = pg_catalog, pg_temp`, `revoke all … from public`, `grant execute` для `authenticated` и `service_role`; затем шесть stored generated columns от собственных полей строки (три expense-колонки одним `ALTER TABLE` — одна перезапись вместо трёх). Без триггеров, проекций, индексов и расширений; финансовые поля, FK, политики, владение и таймстемпы не тронуты. В шапке — политика сессии: `standard_conforming_strings = on`, `lock_timeout = '5s'`, `statement_timeout = '15min'` с обоснованием (и `reset` в конце). Намеренно `set`, а не `set local`: вне транзакции `set local` молча не действует, а политика безопасности, которая может молча не примениться, хуже отсутствующей.
-- **Артефакт заморожен и воспроизводим.** `node scripts/search-emit-migration.mjs --write` генерирует файл детерминированно; в шапке записаны Unicode/ICU, размер и sha256 функции (`394b99739f7ebccd22c33df44557b56bf153ed0855fc07d602708e23307a3c85`). Версия Node в артефакт **не** пишется: содержимое зависит от таблиц Unicode, а не от сборки Node (на этом первый прогон CI и упал — Node 24.22 против 24.18). `lib/__tests__/searchMigration.test.ts` перегенерирует файл и падает при расхождении байт; это же детектор дрейфа Unicode-данных рантайма, и реакция на него — не «перегенерировать», а процедура перестроения из рунбука.
-- **Проверка исполнением** (`postgres-migration`, матрица 15/17): bootstrap-стабы платформы (роли `anon`/`authenticated`/`service_role`, схема `auth`, `auth.users`, `auth.uid()` из `request.jwt.claims`, табличные привилегии) — задокументированы и **не** являются полноценным Supabase-интеграционным тестом; затем реальная цепочка миграций репозитория на пустую базу; затем синтетические строки парити-корпуса вставляются **ролью `authenticated` с активным RLS**; затем применяется сам закоммиченный файл; затем проверки.
-- **Что проверено (37 проверок):** определения и выражения всех шести колонок; свойства и ACL функции; backfill существующих строк по-полю и в join против JS-оракула; null/пустые значения; вычисление при insert; обновление при правке источника; неизменность источника при посторонних апдейтах; отказ прямой записи в generated-колонку (update и insert); **необходимость и достаточность `execute`-гранта**; переименование мерчанта/категории/метки чека без перезаписи ни одной строки расходов (сверка `xmin`); немедленная видимость через join; `on delete set null`; re-pointing категории; видимость seeded-шаблонов и собственных категорий; RLS под не-владельцем (чужие записи, суммы и нормализованные значения не видны, правка не проходит); `lock_timeout` обрывает `ALTER` при конкурирующей блокировке и не оставляет частичной колонки; `drop function` отклоняется, пока колонки зависят (список зависимостей — через `pg_attrdef`); откат (колонки → функция, без `CASCADE`) сохраняет все строки и суммы.
-- **Парити пин к продакшн-SQL:** `scripts/search-parity-postgres.mjs --existing public.search_normalize_v1` гоняет строгий корпус 61 фикстуры, 33 запроса матчинга, контекстные пробы и двухусловную атрибуцию против функции **из миграции**, а не против свежесгенерированного похожего кандидата. Матчинг через реальные таблицы сверяет **точные id**, а не только количества. В CI порядок шагов: `--skip-rollback` → парити → `--rollback-only`.
-- **Рунбук владельца** `docs/search-normalization-migration.md`: статус (закоммичено/проверено/не применено), read-only preflight (версия, кодировка, collation/locale provider, ICU, количества строк и размеры, свободное место, роли), блокировки и перезапись по таблицам, границы транзакции, политика таймаутов и поведение при их срабатывании, диск/WAL/обслуживание, рекомендация окна, пост-проверки, откат и версионирование (v2-переход либо батчевое перестроение) с оговорками о смешанной видимости версий и о триггерах `updated_at` на `expenses`/`merchants`.
-- **Исправления:** откат выключает поиск по всей истории, а не деградирует в скан (поправлено и в `docs/search-retrieval-architecture.md`); запрос зависимостей в рунбуке и в верификаторе шёл по `pg_class` вместо `pg_attrdef` и возвращал пустой список — исправлен и теперь утверждается тестом.
+- Добавлена миграция `20261203010000_search_purchases_v1.sql`: `search_purchases_v1(query, pageSize=20, cursor)` возвращает один bounded JSONB с полными day-qualified receipt/manual покупками, matching ids, `ExpenseQueryRow` payload, page-local counts, `hasMore` и полным cursor.
+- Matching повторяет SEARCH-01: запрос один раз проходит `search_normalize_v1`, literal `strpos`, AND всех токенов внутри одной persisted expense, шесть STORED-полей в oracle order, raw-only category names. Blank/whitespace/punctuation запросы не сканируют историю.
+- Group representative и cursor берутся из полной группы в порядке `occurred_on DESC, created_at DESC, id DESC`; страница считает покупки, запрашивает одну лишнюю группу и никогда не режет позиции. Ответ >5000 expense rows/8 MiB и malformed/oversize args падают явно.
+- RPC — `STABLE SECURITY INVOKER`, pinned `search_path`, без dynamic SQL/account input. Matching и hydration повторяют `expenses.user_id = auth.uid()` поверх RLS; relation joins ограничены владельцем/NULL-template category. Effective EXECUTE — только `authenticated`; explicit default grants для `anon`/`service_role` снимаются.
+- Migration verifier применяет цепочку строго хронологически, RPC — после normalization foundation; rollback сначала удаляет RPC. Новый actual-PostgreSQL harness покрывает corpus parity, hydration, keyset, ACL/RLS/errors и 5000-row performance sanity на non-superuser roles.
+- Исправлен runbook: валидный `rows_hint`, combined rewrite/WAL headroom, per-statement timeout vs transaction locks, effective default function grants и dependency-aware rollback. Контракт — `docs/search-historical-rpc.md`.
 
 ## Состояние origin/main
 
-Baseline `72af8889595c69dca0466512a83cdf8e70b18479` (SEARCH-02B.2B). Один атомарный commit `feat(db): add versioned stored search normalization`; затронуты `supabase/migrations/20261203000000_search_normalization_v1.sql` (новый), `scripts/search-emit-migration.mjs` (новый), `scripts/search-migration-verify.mjs` (новый), `lib/__tests__/searchMigration.test.ts` (новый), `docs/search-normalization-migration.md` (новый), `lib/__fixtures__/searchNormalizationSql.ts`, `scripts/search-parity-postgres.mjs`, `docs/search-retrieval-architecture.md`, `.github/workflows/ci.yml`, `BACKLOG.md`, `HANDOFF.md`, `CHANGELOG.md`. Приложение (`lib/db`, экраны, i18n), схема вне новых колонок, RLS-политики и зависимости не менялись. Генерация артефакта выполнена на Node v24.18.0 (Unicode 17.0, ICU 78.3).
+SEARCH-02C подготовлен одним коммитом `feat(db): add paginated historical purchase search RPC`. Typecheck/Jest, normalization parity и полный migration/RPC/rollback lifecycle прошли в GitHub Actions на PostgreSQL 15 и 17. Deploy и production database access не выполнялись; обе search-миграции остаются только в репозитории.
 
 ## Следующий шаг
 
-**SEARCH-02C** — read-only RPC поиска по всей истории + keyset-пагинация по day-qualified purchase-группам. Обязательно: `SECURITY INVOKER`, явный `user_id = auth.uid()` сверх RLS, закреплённый `search_path`, `REVOKE … FROM PUBLIC` + `execute` только `authenticated`; AND-токены через `strpos` по stored-колонкам; полевой join строго `concat_ws`; пустой/пробельный запрос на сервер не отправлять; честные «ничего не найдено» и счётчики; **обнаружение фундамента** (функция + шесть колонок) и выключение scope, если его нет. Применение миграции к развёрнутой базе — отдельное решение владельца и предпосылка включения поиска по истории.
+После независимого review — SEARCH-02D: typed client wrapper в `lib/db/`, runtime detection RPC + шести колонок и выключение all-history scope при отсутствии фундамента. Не начинать Home switch до отдельного SEARCH-02E.
 
 ## Открытые решения и риски
 
-- **Миграция не применена.** Пока она не применена владельцем, поиск по всей истории включать нельзя; месячный поиск работает и от неё не зависит.
-- **Главный операционный риск — перезапись таблицы под `ACCESS EXCLUSIVE`.** Синтетические 34,5–38,4 с на 100k расходов **не предсказывают** длительность на развёрнутой базе: нужны preflight-количества строк и окно обслуживания.
-- **Deployed-версия PostgreSQL и сборка ICU неизвестны** — вход от владельца; 15.20/17.12 остаются тестовым baseline.
-- **`IMMUTABLE` — обещание, а не гарантия:** stored-колонки не пересчитываются при смене поведения функции; детекторы — запрос `description_norm is distinct from search_normalize_v1(description)` и Jest-перегенерация артефакта.
-- **Батчевое перестроение** даёт смешанную видимость версий и бьёт `updated_at` на `expenses`/`merchants` (триггеры `set_updated_at`); при чувствительности к этому — только v2-переход.
-- Bootstrap-стабы в CI (роли, `auth.users`, `auth.uid()`, привилегии) — не Supabase-интеграционный тест: платформенные детали (реальный `auth`-сервис, PostgREST, пулер) не воспроизводятся.
-- `FX-LATEST-01` открыт. Остаток `BUG-15`: продуктовый контракт сплит-чека + транзакционное удаление. SEARCH-01 — `Done*`, живая проверка не выполнялась. REPORTS-02.3 — manual verification после Web deploy. BUG-5 открыт.
+- Миграции не deployed: до решения владельца all-history scope должен оставаться выключен. Нужны production PostgreSQL/ICU inputs и maintenance-window preflight из runbook.
+- Keyset полон на стабильном dataset, но отдельные RPC calls не образуют snapshot: конкурентные insert/update/delete могут сдвинуть ещё не прочитанные группы.
+- 512 chars / 16 tokens / 50 purchases / 5000 rows / 8 MiB — начальные защитные пределы; менять только по измерениям. Индексов нет; synthetic timing не предсказывает production latency.
+- Category search остаётся raw-only до provenance-safe BUG-5. Клиент, исторические FX, UI scope switch и live Web/Android verification остаются 02D–02F.
+- Bootstrap с Supabase-style roles/grants/RLS — реальный PostgreSQL, но не hosted Supabase/PostgREST integration.
 
 ## Не трогать
 
-- `lib/expenseSearch.ts` — поведенческий оракул: не менять его поведение ради удобства серверной реализации.
-- `supabase/migrations/20261203000000_search_normalization_v1.sql` — сгенерированный артефакт: правки только через `scripts/search-emit-migration.mjs --write`, и никогда «чтобы тест прошёл».
-- `public.search_normalize_v1` не менять на месте (`create or replace` запрещён); новая политика — только `v2` + перестроение + повторный прогон гейтов.
-- Гейт паритета: корпус 61 фикстуры — строгий; расхождение в выведенных пробах принимается только при двух условиях (примитив сервера отличается И композиция доказана); allowlist не расширять, ожидания не регенерировать, оракул не менять.
-- Привилегии: `execute` нужен каждой пишущей роли, иначе insert падает; `security definer` для нормализатора запрещён; RLS не ослаблять.
-- Харнессы PostgreSQL — только одноразовая база: loopback/CI-хост, синтетика, без продакшн-кредов и service-role. Job `typecheck`/Jest, `postgres-parity` и `postgres-migration` не ослаблять; бенчмарк остаётся dispatch-only.
-- Для RPC: пустой/пробельный запрос не отправлять на сервер; `SECURITY INVOKER`, явный фильтр по аккаунту сверх RLS, закреплённый `search_path`, `REVOKE … FROM PUBLIC`; никакого `SECURITY DEFINER`; расширения и индексы — только с измерениями; при отсутствии фундамента scope выключать, а не деградировать.
-- Диапазонные чтения `fx_rates` держать на `fetchAllRows`; одиночные bounded-запросы курсов (`.limit(1)`) не пагинировать; `fetchAllRows` в `anchorRates` импортировать из `./db/pagination`.
-- Ключи презентации покупок — day-qualified (`purchasePresentationKey`) в обоих режимах; `unit.expenses` не сужать до `matchingExpenses`; membership-read и `deleteReceipt` — привязаны к originating-аккаунту; единое владение загрузкой Home не ослаблять.
-- Деньги, даты и frozen EUR anchors не трогать ни в одном шаге поиска.
-- Не включать `.env`, `supabase/.temp/*` и временные артефакты в коммиты.
+- Не менять frozen `search_normalize_v1`/шесть generated columns; policy change — только v2 + rebuild. Не добавлять fallback с read-time normalization.
+- Не сужать hydrated purchase до matching rows и не заменять day-qualified `(date, kind, id)` bare `coalesce` identity.
+- RPC остаётся `SECURITY INVOKER`, authenticated-only, с explicit owner filter и pinned path; RLS/financial/date/frozen-anchor semantics не менять.
+- Не добавлять offset/global count, FTS/ILIKE/trigram/semantic search, indexes/extensions, TypeScript wrapper или Home UI в SEARCH-02C.
+- Не включать `.env`, `supabase/.temp/*`, production credentials или временные PostgreSQL artifacts в коммиты.
