@@ -78,6 +78,18 @@ const flags = new Set(process.argv.slice(2));
 const wantFullSweep = flags.has('--full-sweep');
 const wantPerf = flags.has('--perf') || flags.has('--full-sweep');
 const sqlOnly = flags.has('--sql-only');
+/**
+ * `--existing public.search_normalize_v1` gates an already-installed
+ * function instead of the comparison variants. SEARCH-02B.2C uses it to pin
+ * this corpus to the function the committed migration actually creates,
+ * rather than to a freshly generated lookalike.
+ */
+const existingIndex = process.argv.indexOf('--existing');
+const existingFunction =
+  existingIndex >= 0 ? process.argv[existingIndex + 1] : null;
+if (existingFunction !== null && !/^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$/u.test(existingFunction)) {
+  throw new Error(`Unsupported function name: ${existingFunction}`);
+}
 
 const replacements = deriveReplacements(oracleNormalize);
 const WHITESPACE_CLASS = toPostgresBracketExpression(
@@ -85,7 +97,7 @@ const WHITESPACE_CLASS = toPostgresBracketExpression(
 );
 
 /** Candidate variants. The first is the one the corpus is generated against. */
-const VARIANTS = [
+const COMPARISON_VARIANTS = [
   {
     name: 'search_normalize',
     description: 'database default collation; Final_Sigma and U+0130 pre-passes',
@@ -137,6 +149,23 @@ const VARIANTS = [
     expectFailure: true,
   },
 ];
+
+const VARIANTS =
+  existingFunction === null
+    ? COMPARISON_VARIANTS
+    : [
+        {
+          name: existingFunction,
+          description: 'already installed by the committed migration',
+          options: {
+            ...sqlModule.RECOMMENDED_CANDIDATE_OPTIONS,
+            functionName: existingFunction.split('.').pop(),
+          },
+          needsIcu: false,
+          gated: true,
+          install: false,
+        },
+      ];
 
 function variantSql(variant) {
   return buildCandidateNormalizationSql(replacements, variant.options);
@@ -399,6 +428,15 @@ function phaseInstall(database) {
       !database.turkish_collation_available
     ) {
       console.log(`  ${variant.name.padEnd(28)} SKIPPED (no tr-TR-x-icu collation)`);
+      continue;
+    }
+
+    if (variant.install === false) {
+      console.log(
+        `  ${variant.name.padEnd(30)} already installed — gating the migration’s own function`,
+      );
+      report.variants.push({ name: variant.name, description: variant.description });
+      active.push(variant);
       continue;
     }
 

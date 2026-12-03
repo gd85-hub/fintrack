@@ -104,6 +104,61 @@ jobs:
         env:
           PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
 
+  # SEARCH-02B.2C: executes the committed migration itself against the real
+  # migration chain in a disposable service container, with non-superuser roles
+  # and RLS active, then pins the normalization corpus to the function that
+  # migration creates. Committing and verifying are not deploying: the
+  # migration is never applied to the deployed database by CI.
+  postgres-migration:
+    name: Search migration (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['15', '17']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: parity
+          POSTGRES_INITDB_ARGS: --encoding=UTF8
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Record the client version
+        run: psql --version
+
+      - name: Apply and verify the committed migration
+        run: node scripts/search-migration-verify.mjs --skip-rollback
+        env:
+          PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
+
+      - name: Pin the normalization corpus to the migration's own function
+        run: >-
+          node scripts/search-parity-postgres.mjs
+          --existing public.search_normalize_v1
+        env:
+          PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
+
+      - name: Verify the rollback procedure
+        run: node scripts/search-migration-verify.mjs --rollback-only
+        env:
+          PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
   # SEARCH-02B.2B: storage/retrieval architecture evidence. Synthetic schema and
   # rows in a disposable service container, dropped and rebuilt on every run.
   # Not part of the routine gate: it is slow, and its absolute timings are

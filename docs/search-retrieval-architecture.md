@@ -411,10 +411,17 @@ pin the corpus to it.
 ### Rollback
 
 Dropping the six columns is a catalog operation (`DROP COLUMN` does not rewrite
-the table), and the RPC falls back to read-time normalization, which is correct
-but slow — the §5 numbers quantify exactly how slow. Nothing in the rollback
-path touches source data: the original columns are never modified, and no
-money, date or frozen EUR anchor is involved anywhere in this design.
+the table), and nothing in the rollback path touches source data: the original
+columns are never modified, and no money, date or frozen EUR anchor is involved
+anywhere in this design.
+
+**Correction to the first version of this report, which said the RPC would
+"fall back to read-time normalization".** It must not. Normalizing the whole
+history per request was measured at 20–25 s for one query over 100,000
+expenses — an outage dressed up as a feature. If the foundation is absent (the
+function or the six columns), all-history search must be **disabled**, leaving
+the accepted month-scoped search working. SEARCH-02C therefore has to detect
+its foundation and switch the scope off, not degrade into a scan.
 
 ### RLS and account isolation
 
