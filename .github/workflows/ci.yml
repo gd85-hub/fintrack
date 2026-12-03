@@ -155,6 +155,11 @@ jobs:
         env:
           PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
 
+      - name: Verify the historical purchase-search RPC
+        run: node scripts/search-rpc-verify.mjs
+        env:
+          PARITY_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/parity
+
       - name: Verify the rollback procedure
         run: node scripts/search-migration-verify.mjs --rollback-only
         env:

@@ -499,3 +499,9 @@ evidence above:
 
 Applying the migration to a deployed database stays a separate owner decision
 after SEARCH-02B.2C is reviewed.
+
+SEARCH-02C's accepted concrete transport contract, cursor, ACL and rollback
+order are documented in [`search-historical-rpc.md`](./search-historical-rpc.md).
+It returns one bounded JSONB envelope so PostgREST cannot truncate positions
+inside a selected purchase; page counts are deliberately page-local rather
+than an expensive claim about the whole history.

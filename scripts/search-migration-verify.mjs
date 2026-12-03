@@ -171,6 +171,11 @@ alter default privileges in schema public
   grant all on tables to anon, authenticated, service_role;
 alter default privileges in schema public
   grant all on sequences to anon, authenticated, service_role;
+-- Supabase also installs explicit default EXECUTE grants for functions. The
+-- RPC migration must revoke anon/service_role directly; revoking PUBLIC alone
+-- does not remove grants that name those roles.
+alter default privileges in schema public
+  grant execute on functions to anon, authenticated, service_role;
 `;
 }
 
@@ -195,7 +200,12 @@ function phaseChain() {
 
   const files = migrationFiles();
   const target = path.basename(MIGRATION_PATH);
-  const before = files.filter((name) => name !== target);
+  const targetIndex = files.indexOf(target);
+  if (targetIndex < 0) {
+    throw new Error(`Normalization migration is missing from the chain: ${target}`);
+  }
+  const before = files.slice(0, targetIndex);
+  const after = files.slice(targetIndex + 1);
 
   for (const name of before) {
     const ms = applyMigration(name);
@@ -206,7 +216,7 @@ function phaseChain() {
   runSql(
     'grant all on all tables in schema public to anon, authenticated, service_role;',
   );
-  return { files, target, before };
+  return { files, target, before, after };
 }
 
 /** Rows from the parity corpus, owned by account A, plus a non-owner's rows. */
@@ -362,7 +372,7 @@ function phaseStructure() {
     JSON.stringify(meta?.config),
   );
   check(
-    'PUBLIC execute was revoked and only writer roles were granted',
+    'PUBLIC execute was revoked and both required writer roles were granted',
     typeof meta?.acl === 'string' &&
       !/(^| )=X\//u.test(meta.acl) &&
       meta.acl.includes('authenticated=X/') &&
@@ -370,6 +380,9 @@ function phaseStructure() {
     String(meta?.acl),
   );
   notes.push(`normalizer ACL: ${meta?.acl}`);
+  notes.push(
+    'The bootstrap intentionally models explicit default function grants; the later RPC migration removes anon from the normalizer without changing its authenticated/service_role writer grants.',
+  );
 }
 
 function phaseStoredValues(seed) {
@@ -897,7 +910,8 @@ function phaseRollback() {
   notes.push(`dependency check lists: ${JSON.stringify(dependencies)}`);
 
   const rollback = [
-    '-- Rollback: derived columns first, then the normalizer. No CASCADE.',
+    '-- Rollback: dependent RPC, derived columns, then the normalizer. No CASCADE.',
+    'drop function public.search_purchases_v1(text, integer, jsonb);',
     'alter table public.expenses',
     '  drop column description_norm,',
     '  drop column raw_name_norm,',
@@ -1026,6 +1040,14 @@ try {
     phaseRelatedRecords();
     phaseRls();
     phaseLockPolicy();
+
+    if (chain.after.length > 0) {
+      heading('applying migrations that depend on the normalization foundation');
+      for (const name of chain.after) {
+        const ms = applyMigration(name);
+        console.log(`  applied ${name.padEnd(48)} ${ms.toFixed(0)} ms`);
+      }
+    }
 
     if (!SKIP_ROLLBACK) {
       phaseRollback();
