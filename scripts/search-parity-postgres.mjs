@@ -22,12 +22,17 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
-import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
+
+import {
+  createSession,
+  emit,
+  insertRows,
+  marked,
+  psqlVersion,
+} from './pg-harness.mjs';
 
 register('./ts-extension-resolver.mjs', import.meta.url);
 
@@ -56,8 +61,13 @@ const {
 const {
   MAX_CODE_POINT,
   SURROGATE_RANGE,
+  CANDIDATE_COMPOSITION,
+  DOTTED_CAPITAL_I,
+  DOTTED_CAPITAL_I_LOWER,
+  applyFinalSigma,
   buildCandidateNormalizationSql,
   contextualProbeStrings,
+  deriveLowercasePairs,
   derivePropertyRanges,
   deriveReplacements,
   postgresStringLiteral,
@@ -142,151 +152,18 @@ if (sqlOnly) {
 }
 
 // ---------------------------------------------------------------------------
-// Connection safety
+// Session against the disposable database
 // ---------------------------------------------------------------------------
 
-const ALLOWED_HOSTS = new Set([
-  'localhost',
-  '127.0.0.1',
-  '::1',
-  '[::1]',
-  'postgres', // the GitHub Actions service container
-]);
-
-function connectionEnvironment(rawUrl) {
-  if (!rawUrl) {
-    throw new Error(
-      'PARITY_DATABASE_URL is not set. Point it at a disposable PostgreSQL 13+ database.',
-    );
-  }
-
-  const url = new URL(rawUrl);
-  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
-    throw new Error(`Unsupported connection scheme: ${url.protocol}`);
-  }
-  if (!ALLOWED_HOSTS.has(url.hostname)) {
-    throw new Error(
-      `Refusing to connect to ${url.hostname}: this harness only runs against a disposable local or CI database.`,
-    );
-  }
-  if (/supabase|prod/iu.test(rawUrl)) {
-    throw new Error('Refusing a connection string that looks like a hosted or production database.');
-  }
-
-  // Passed through the environment rather than argv, so a password never
-  // appears in the process list.
-  return {
-    PGHOST: url.hostname,
-    PGPORT: url.port || '5432',
-    PGUSER: decodeURIComponent(url.username) || 'postgres',
-    PGPASSWORD: decodeURIComponent(url.password),
-    PGDATABASE: url.pathname.replace(/^\//u, '') || 'postgres',
-    PGCLIENTENCODING: 'UTF8',
-    PGOPTIONS: '-c client_min_messages=warning',
-  };
-}
-
-// ---------------------------------------------------------------------------
-// psql plumbing
-// ---------------------------------------------------------------------------
-
-const workDir = mkdtempSync(path.join(tmpdir(), 'search-parity-'));
-let pgEnvironment;
-
-function psqlVersion() {
-  const result = spawnSync('psql', ['--version'], { encoding: 'utf8' });
-  if (result.error || result.status !== 0) {
-    throw new Error(
-      'psql is not available on PATH. Install the PostgreSQL client or run the dedicated CI job.',
-    );
-  }
-  return result.stdout.trim();
-}
-
-let scriptCounter = 0;
-
-/**
- * Runs one SQL script and returns `{ lines, wallMs }`. Fails the whole run on
- * the first SQL error (ON_ERROR_STOP), so a partial result can never be read
- * as a pass.
- */
-function runSql(sql, { allowFailure = false } = {}) {
-  scriptCounter += 1;
-  const file = path.join(workDir, `step-${scriptCounter}.sql`);
-  writeFileSync(file, sql, 'utf8');
-
-  const started = process.hrtime.bigint();
-  const result = spawnSync(
-    'psql',
-    [
-      '-X',
-      '-q',
-      '--no-psqlrc',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '--tuples-only',
-      '--no-align',
-      '--file',
-      file,
-    ],
-    {
-      encoding: 'utf8',
-      env: { ...process.env, ...pgEnvironment },
-      maxBuffer: 256 * 1024 * 1024,
-    },
-  );
-  const wallMs = Number(process.hrtime.bigint() - started) / 1e6;
-
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status !== 0 && !allowFailure) {
-    throw new Error(
-      `psql failed (exit ${result.status}):\n${result.stderr}\n--- script head ---\n${sql.slice(0, 2000)}`,
-    );
-  }
-
-  return {
-    wallMs,
-    status: result.status,
-    stderr: result.stderr,
-    lines: result.stdout.split('\n').filter((line) => line.length > 0),
-  };
-}
-
-/** Parses `MARK:name:payload` lines into a map of parsed JSON payloads. */
-function marked(lines) {
-  const payloads = new Map();
-  for (const line of lines) {
-    const match = /^MARK:([a-z0-9_.-]+):(.*)$/u.exec(line);
-    if (!match) {
-      continue;
-    }
-    payloads.set(match[1], JSON.parse(match[2] === '' ? 'null' : match[2]));
-  }
-  return payloads;
-}
-
-/** `select` that emits exactly one self-identifying line. */
-function emit(name, expression) {
-  return `select 'MARK:${name}:' || coalesce((${expression})::text, 'null');`;
-}
+// The connection guard, the ON_ERROR_STOP plumbing and the MARK protocol live
+// in scripts/pg-harness.mjs, shared with the retrieval benchmark. The session
+// opens inside the run below, so a missing or refused connection string is
+// reported as one line rather than a stack trace.
+let session = null;
+const runSql = (sql, options) => session.runSql(sql, options);
 
 const literal = (value) => postgresStringLiteral(value);
 
-/** Values as `insert … values` statements, batched so no statement is huge. */
-function insertRows(table, columns, rows, batchSize = 2000) {
-  const statements = [];
-  for (let index = 0; index < rows.length; index += batchSize) {
-    const batch = rows.slice(index, index + batchSize);
-    statements.push(
-      `insert into ${table} (${columns.join(', ')}) values\n` +
-        batch.map((row) => `  (${row.join(', ')})`).join(',\n') +
-        ';',
-    );
-  }
-  return statements.join('\n');
-}
 
 // ---------------------------------------------------------------------------
 // Report accumulation
@@ -551,6 +428,135 @@ function phaseInstall(database) {
   return active;
 }
 
+/** The SQL expression for one variant's lowercase step, applied to `expr`. */
+function lowercaseSql(variant, expr) {
+  if (variant.options.lowerStrategy === 'derived-table') {
+    const pairs = deriveLowercasePairs();
+    return `translate(${expr}, ${literal(pairs.from)}, ${literal(pairs.to)})`;
+  }
+  const collate =
+    variant.options.lowerCollation == null
+      ? ''
+      : ` collate "${variant.options.lowerCollation}"`;
+  return `lower(${expr}${collate})`;
+}
+
+/**
+ * Runs one data-driven stage on the server for a whole set of intermediate
+ * values at once, keyed by label.
+ */
+function serverStage(name, values, expression) {
+  const rows = [...values].map(([label, value]) => [
+    literal(label),
+    literal(value),
+  ]);
+  const payloads = marked(
+    runSql(
+      [
+        'drop table if exists parity_stage;',
+        'create temporary table parity_stage(label text primary key, value text);',
+        insertRows('parity_stage', ['label', 'value'], rows, 2000),
+        emit(
+          `stage.${name}`,
+          `select coalesce(jsonb_object_agg(label, ${expression}), '{}'::jsonb) from parity_stage`,
+        ),
+      ].join('\n'),
+    ).lines,
+  );
+  const result = payloads.get(`stage.${name}`) ?? {};
+  return new Map(Object.entries(result));
+}
+
+/**
+ * Proves (or disproves) that the SQL composition is the intended one for each
+ * mismatching input, by running the composition steps in JavaScript while
+ * taking every data-driven step from the server itself.
+ *
+ * If the reconstruction equals what the server's function returned, the SQL
+ * pipeline demonstrably does what the candidate intends, and the difference
+ * from the oracle can only come from the server's Unicode data. If it does
+ * not, the candidate is at fault — whatever unrelated primitive differences
+ * the same string may also contain. This is what stops a known-divergent code
+ * point from excusing a regression elsewhere in the same input.
+ */
+function verifyComposition(variant, mismatches) {
+  const inputs = new Map(
+    mismatches.map((mismatch, index) => [`m${index}`, mismatch.input ?? '']),
+  );
+
+  const afterNfkc = serverStage('nfkc', inputs, 'normalize(value, NFKC)');
+
+  const beforeLower = new Map();
+  for (const [label] of inputs) {
+    const value = afterNfkc.get(label) ?? '';
+    beforeLower.set(
+      label,
+      variant.options.includeFinalSigma === false &&
+        variant.options.includeDottedI === false
+        ? value
+        : compositionBeforeLower(variant, value),
+    );
+  }
+
+  const lowered = serverStage(
+    'lower',
+    beforeLower,
+    lowercaseSql(variant, 'value'),
+  );
+
+  const replaced = new Map();
+  for (const [label] of inputs) {
+    replaced.set(
+      label,
+      CANDIDATE_COMPOSITION.afterLower(lowered.get(label) ?? '', replacements),
+    );
+  }
+
+  const decomposed = serverStage('nfd', replaced, 'normalize(value, NFD)');
+
+  const stripped = new Map();
+  for (const [label] of inputs) {
+    stripped.set(
+      label,
+      CANDIDATE_COMPOSITION.stripMarksAfterLatin(decomposed.get(label) ?? ''),
+    );
+  }
+
+  const recomposed = serverStage('nfc', stripped, 'normalize(value, NFC)');
+
+  const verdicts = new Map();
+  mismatches.forEach((mismatch, index) => {
+    const label = `m${index}`;
+    const reconstructed = CANDIDATE_COMPOSITION.collapse(
+      recomposed.get(label) ?? '',
+    );
+    verdicts.set(index, {
+      reconstructed,
+      compositionVerified: reconstructed === (mismatch.actual ?? ''),
+    });
+  });
+  return verdicts;
+}
+
+/** The pre-lower composition, honouring the variant's enabled pre-passes. */
+function compositionBeforeLower(variant, value) {
+  if (
+    variant.options.includeFinalSigma !== false &&
+    variant.options.includeDottedI !== false
+  ) {
+    return CANDIDATE_COMPOSITION.beforeLower(value);
+  }
+  // Only the full combination is a gated variant; the reduced ones are
+  // informational, so the closest honest reconstruction is used.
+  let working = value;
+  if (variant.options.includeDottedI !== false) {
+    working = working.split(DOTTED_CAPITAL_I).join(DOTTED_CAPITAL_I_LOWER);
+  }
+  if (variant.options.includeFinalSigma !== false) {
+    working = applyFinalSigma(working);
+  }
+  return working;
+}
 /**
  * Decides, from the server's own primitives, whether each mismatch is a
  * difference in the server's Unicode data or a defect in the candidate.
@@ -654,21 +660,50 @@ function attribute(variant, mismatches) {
     return null;
   }
 
-  const attributed = mismatches.map((mismatch) => {
+  // Two independent conditions must both hold before a difference may be
+  // blamed on the runtime rather than on the candidate.
+  const compositions = verifyComposition(variant, mismatches);
+
+  const attributed = mismatches.map((mismatch, index) => {
     const involved = new Set([
       ...(mismatch.input ?? ''),
       ...(mismatch.input ?? '').normalize('NFKC'),
     ]);
+    let primitive = null;
+    let codePoint = null;
     for (const character of involved) {
-      const codePoint = character.codePointAt(0) ?? 0;
-      const primitive = differingPrimitive(codePoint);
-      if (primitive) {
-        const key = `U+${codePoint.toString(16).toUpperCase().padStart(4, '0')} ${primitive}`;
-        ledger.set(key, (ledger.get(key) ?? 0) + 1);
-        return { ...mismatch, cause: 'server-unicode-data', codePoint, primitive };
+      const candidatePoint = character.codePointAt(0) ?? 0;
+      const differing = differingPrimitive(candidatePoint);
+      if (differing) {
+        primitive = differing;
+        codePoint = candidatePoint;
+        break;
       }
     }
-    return { ...mismatch, cause: 'candidate' };
+
+    const composition = compositions.get(index);
+    const compositionVerified = composition?.compositionVerified === true;
+
+    if (primitive && compositionVerified) {
+      const key = `U+${codePoint.toString(16).toUpperCase().padStart(4, '0')} ${primitive}`;
+      ledger.set(key, (ledger.get(key) ?? 0) + 1);
+      return {
+        ...mismatch,
+        cause: 'server-unicode-data',
+        codePoint,
+        primitive,
+        reconstructed: composition?.reconstructed,
+      };
+    }
+
+    return {
+      ...mismatch,
+      cause: 'candidate',
+      primitive,
+      codePoint,
+      compositionVerified,
+      reconstructed: composition?.reconstructed,
+    };
   });
 
   return {
@@ -776,7 +811,11 @@ function compareNormalization(label, fixtures, variants, { gate }) {
         `      ${entry.cause === 'candidate' ? 'CANDIDATE' : entry.primitive.padEnd(9)}` +
           ` ${entry.label}: input=[${describeCodePoints(entry.input)}]` +
           ` oracle=[${describeCodePoints(entry.expected)}]` +
-          ` postgres=[${describeCodePoints(entry.actual ?? '')}]`,
+          ` postgres=[${describeCodePoints(entry.actual ?? '')}]` +
+          (entry.cause === 'candidate'
+            ? ` composition=${entry.compositionVerified ? 'verified' : 'DIFFERS'}` +
+              ` reconstructed=[${describeCodePoints(entry.reconstructed ?? '')}]`
+            : ''),
       );
     }
     if (ledger.length > 0) {
@@ -816,7 +855,7 @@ function compareNormalization(label, fixtures, variants, { gate }) {
         `${variant.name}: ${unacceptable.length} ${label} mismatch(es) the candidate is responsible for.`,
         unacceptable.slice(0, 20).map(
           (entry) =>
-            `${entry.label}: input=[${describeCodePoints(entry.input)}] oracle=[${describeCodePoints(entry.expected)}] postgres=[${describeCodePoints(entry.actual ?? '')}] cause=${entry.cause}${entry.primitive ? `/${entry.primitive}` : ''}`,
+            `${entry.label}: input=[${describeCodePoints(entry.input)}] oracle=[${describeCodePoints(entry.expected)}] postgres=[${describeCodePoints(entry.actual ?? '')}] cause=${entry.cause}${entry.primitive ? `/${entry.primitive}` : ''} composition=${entry.compositionVerified === false ? 'DIFFERS' : 'verified'}`,
         ),
       );
     }
@@ -1250,7 +1289,11 @@ function phasePerformance(variants) {
 // ---------------------------------------------------------------------------
 
 try {
-  pgEnvironment = connectionEnvironment(process.env.PARITY_DATABASE_URL);
+  session = createSession({
+    url: process.env.PARITY_DATABASE_URL,
+    envName: 'PARITY_DATABASE_URL',
+    prefix: 'search-parity-',
+  });
   psqlVersion();
 
   const database = phaseEnvironment();
@@ -1312,5 +1355,5 @@ try {
   console.error(`FAIL: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
 } finally {
-  rmSync(workDir, { recursive: true, force: true });
+  session?.dispose();
 }

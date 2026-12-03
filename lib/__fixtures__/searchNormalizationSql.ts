@@ -488,6 +488,50 @@ export function deriveLowercasePairs(): Readonly<{
 }
 
 /** The candidate pipeline with its derived replacement table applied. */
+/**
+ * The candidate pipeline split into its JavaScript-side composition steps and
+ * its data-driven steps.
+ *
+ * The data-driven steps (`normalize()` and lowercase) are the ones whose
+ * result depends on the runtime's Unicode tables; everything else is pure
+ * composition built from the derived ranges. The cross-runtime harness runs
+ * the composition steps here while taking each data-driven step from the
+ * server, which proves that the SQL *composition* reproduces the intended one
+ * even when the two runtimes disagree about the data. Without that split, an
+ * unrelated primitive difference anywhere in a string could excuse a genuine
+ * SQL regression elsewhere in it.
+ */
+export const CANDIDATE_COMPOSITION = {
+  /** Before lowercasing: the two gaps a per-character lower() cannot close. */
+  beforeLower(value: string): string {
+    return applyFinalSigma(
+      value.split(DOTTED_CAPITAL_I).join(DOTTED_CAPITAL_I_LOWER),
+    );
+  },
+  /** After lowercasing: the derived single-character replacement table. */
+  afterLower(
+    value: string,
+    replacements: ReadonlyMap<string, string>,
+  ): string {
+    let working = value;
+    for (const [from, to] of replacements) {
+      working = working.split(from).join(to);
+    }
+    return working;
+  },
+  /** Between NFD and NFC: drop marks only after a Latin base. */
+  stripMarksAfterLatin(value: string): string {
+    return value.replace(expressions().markAfterLatin, '');
+  },
+  /** After NFC: punctuation and whitespace runs collapse, then trim. */
+  collapse(value: string): string {
+    const { punctuationOrSymbolRun, whitespaceRun } = expressions();
+    return value
+      .replace(punctuationOrSymbolRun, ' ')
+      .replace(whitespaceRun, ' ')
+      .trim();
+  },
+} as const;
 export function candidateNormalize(
   value: string,
   replacements: ReadonlyMap<string, string>,

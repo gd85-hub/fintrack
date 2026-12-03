@@ -28,6 +28,7 @@ import {
   ORACLE_SET_TESTS,
   RECOMMENDED_CANDIDATE_OPTIONS,
   SURROGATE_RANGE,
+  CANDIDATE_COMPOSITION,
   buildCandidateNormalizationSql,
   candidateNormalize,
   casedAndCaseIgnorableCodePoints,
@@ -36,6 +37,7 @@ import {
   derivePropertyRanges,
   parityProbeCodePoints,
   postgresCharacterEntry,
+  simpleLower,
   toPostgresBracketExpression,
   type CodePointRange,
 } from '../__fixtures__/searchNormalizationSql';
@@ -285,6 +287,43 @@ describe('multi-character contextual parity', () => {
   });
 });
 
+describe('candidate composition stages', () => {
+  /** The staged pipeline, with the data-driven steps taken from JavaScript. */
+  function viaStages(input: string): string {
+    const beforeLower = CANDIDATE_COMPOSITION.beforeLower(
+      input.normalize('NFKC'),
+    );
+    const replaced = CANDIDATE_COMPOSITION.afterLower(
+      simpleLower(beforeLower),
+      replacements,
+    );
+    const stripped = CANDIDATE_COMPOSITION.stripMarksAfterLatin(
+      replaced.normalize('NFD'),
+    );
+    return CANDIDATE_COMPOSITION.collapse(stripped.normalize('NFC'));
+  }
+
+  test.each(NORMALIZATION_FIXTURES)(
+    'the stages reproduce the whole pipeline for $label',
+    ({ input }) => {
+      expect(viaStages(input)).toBe(candidateNormalize(input, replacements));
+    },
+  );
+
+  test('the stages reproduce the whole pipeline in every probed context', () => {
+    // The cross-runtime harness runs these stages while taking NFKC, NFD, NFC
+    // and the lowercase step from PostgreSQL, and concludes from a match that
+    // the SQL composition is the intended one. That conclusion is only valid
+    // while the stages and the whole pipeline agree here.
+    const mismatches: string[] = [];
+    for (const { label, value } of contextualProbeStrings()) {
+      if (viaStages(value) !== candidateNormalize(value, replacements)) {
+        mismatches.push(label);
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+});
 describe('recent-Unicode canaries', () => {
   test('every canary has exactly one recorded expectation', () => {
     const labels = UNICODE_VERSION_SENSITIVE.map(({ label }) => label);
