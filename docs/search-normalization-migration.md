@@ -69,7 +69,12 @@ select attrelid::regclass::text as table_name, attname
 
 -- Size of the work: the rewrite is proportional to these.
 select relname,
-       (select count(*) from public.expenses) filter (where relname = 'expenses') as rows_hint,
+       case relname
+         when 'expenses'   then (select count(*) from public.expenses)
+         when 'merchants'  then (select count(*) from public.merchants)
+         when 'categories' then (select count(*) from public.categories)
+         when 'receipts'   then (select count(*) from public.receipts)
+       end as rows_hint,
        pg_size_pretty(pg_total_relation_size(c.oid)) as total_size,
        pg_size_pretty(pg_relation_size(c.oid)) as heap_size
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
@@ -91,6 +96,10 @@ select pg_size_pretty(sum(pg_total_relation_size(c.oid))) as public_total
 select rolname from pg_roles
  where rolname in ('authenticated', 'service_role', 'anon');
 ```
+
+The `rows_hint` query above is executed by the disposable PostgreSQL 15/17
+verification job. It deliberately uses `CASE`: `FILTER` applies to aggregate
+calls, not to a scalar subquery.
 
 **Record the server version and ICU build.** They are owner-provided inputs:
 the parity gate ran against PostgreSQL 15.20 and 17.12 with ICU collation
@@ -134,6 +143,14 @@ and a safety policy that can silently not apply is worse than none.
 The file resets `statement_timeout` and `lock_timeout` at the end so they do
 not leak into later migrations in the same session.
 
+`statement_timeout` is **per statement**, not a bound for the whole migration
+transaction. Each table rewrite receives its own 15-minute budget. The
+transaction can therefore run longer than 15 minutes in total, and every
+`ACCESS EXCLUSIVE` lock acquired by a successful statement is retained until
+the surrounding transaction commits or rolls back. `lock_timeout` bounds each
+lock acquisition; it does not release locks already acquired by earlier
+statements.
+
 ### On timeout or failure
 
 - **`lock_timeout` fires** → `ERROR: canceling statement due to lock timeout`.
@@ -151,9 +168,11 @@ not leak into later migrations in the same session.
 
 ## 4. Disk, WAL and maintenance
 
-- A rewrite needs **free space of at least the size of the largest table being
-  rewritten**, on top of current usage, until the transaction commits.
-- WAL volume is roughly the size of the rewritten tables (plus the added
+- All four rewritten heaps coexist with their originals until the **single
+  transaction** commits. Free-space planning must therefore cover the
+  **combined size of every rewritten table**, plus the generated-column
+  growth and operational margin — not merely the largest table.
+- WAL volume is roughly the combined size of all rewritten tables (plus the added
   columns, ~94 % of the source text size, about a fifth of the `expenses`
   table including overhead). Check WAL archiving/replication headroom if
   either is configured.
@@ -166,7 +185,8 @@ not leak into later migrations in the same session.
 A short, announced maintenance window with writes paused:
 
 1. Run the preflight queries and record the output.
-2. Confirm free space ≥ largest table size.
+2. Confirm free space comfortably exceeds the combined rewritten-table size,
+   generated-column growth and expected WAL/replication backlog.
 3. Apply during low traffic; expect the `expenses` table to be unavailable for
    the rewrite's duration.
 4. If `lock_timeout` fires, stop and retry later rather than removing the
@@ -206,10 +226,34 @@ analyze public.categories;
 analyze public.receipts;
 ```
 
+### Effective function privileges
+
+Supabase-style environments may install explicit default `EXECUTE` grants for
+`anon`, `authenticated` and `service_role`. Such a named-role grant survives
+`REVOKE ... FROM PUBLIC`. Inspect effective privileges, not only `proacl` text:
+
+```sql
+select role_name,
+       has_function_privilege(role_name,
+         'public.search_normalize_v1(text)', 'EXECUTE') as normalizer,
+       has_function_privilege(role_name,
+         'public.search_purchases_v1(text,integer,jsonb)', 'EXECUTE') as search_rpc
+from unnest(array['anon','authenticated','service_role']) role_name;
+```
+
+After SEARCH-02C, the expected result is: normalizer — `authenticated` and
+`service_role`; search RPC — `authenticated` only. The RPC migration revokes
+the possible explicit `anon` grant on the normalizer without changing its two
+required writer grants.
+
 ## 7. Rollback
 
 ```sql
--- 1. Check what depends on the normalizer. Expect exactly the six columns.
+-- 0. Disable all-history search in the client/configuration first. Month
+--    search remains available. Then remove the dependent read API.
+drop function public.search_purchases_v1(text, integer, jsonb);
+
+-- 1. Check what still depends on the normalizer. Expect exactly the six columns.
 select a.attrelid::regclass::text as table_name, a.attname
   from pg_depend d
   join pg_attrdef ad on ad.oid = d.objid
@@ -232,7 +276,8 @@ alter table public.receipts drop column merchant_label_norm;
 drop function public.search_normalize_v1(text);
 ```
 
-`DROP COLUMN` is a catalog operation — it does not rewrite the table — so
+The dependent RPC must be removed before its foundation. `DROP COLUMN` is a
+catalog operation — it does not rewrite the table — so
 rollback is fast and **preserves every source value**: no financial field,
 amount, date or frozen EUR anchor is touched at any point. CI runs this exact
 procedure and then re-counts rows and sums amounts to prove it.
