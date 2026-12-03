@@ -220,11 +220,11 @@ faster than the other.
   **20–25 seconds** for one query over 100,000 expenses, and 44–50 seconds
   once the matched purchase groups are hydrated. SEARCH-02B.2A's warning is
   confirmed with a full query, not an isolated function call.
-- Precomputation removes the problem outright: **450–620× faster** on every
-  query shape, on both versions. A full-history search lands at **42–51 ms**,
+- Precomputation removes the problem outright: **432–663× faster** on every
+  query shape, on both versions. A full-history search lands at **42–52 ms**,
   and **100–114 ms** including purchase-group hydration — without any index.
 - The projection is about **2× faster than stored columns** (14–25 ms versus
-  42–51 ms), because it scans one table instead of joining four. Both are far
+  42–52 ms), because it scans one table instead of joining four. Both are far
   inside a usable budget.
 - Selectivity barely matters: a no-match query costs the same as one matching
   9,730 rows, because every candidate row is scanned either way. That is the
@@ -270,10 +270,10 @@ PostgreSQL 17 / PostgreSQL 15, at 100,000 expenses:
 
 **What this settles.**
 
-- The write-path cost is real but small in absolute terms: **~0.35 ms per
-  inserted expense** (three fields normalized) and ~0.15 ms per updated row.
-  A receipt of twelve line items pays about 4 ms once. Accepted, as the brief
-  allows, because it buys a 450–620× read improvement.
+- The write-path cost is real but small in absolute terms: **0.35–0.40 ms
+  per inserted expense** (three fields normalized) and ~0.15 ms per updated
+  row. A receipt of twelve line items pays about 4–5 ms once. Accepted, as the brief
+  allows, because it buys a 432–663× read improvement.
 - **A reference rename is O(1) with stored columns and O(referencing rows) with
   a projection** — 0.6 ms versus 27–53 ms here, and the fan-out grows with
   history (598 expenses for one merchant, 3,174 for one category at this size).
@@ -305,7 +305,7 @@ indexable without trigrams. **No index is proposed**, and the evidence supports
 that choice:
 
 - the scan over precomputed text already answers a full-history query in
-  42–51 ms at 100,000 expenses, and selectivity does not change the cost, so an
+  42–52 ms at 100,000 expenses, and selectivity does not change the cost, so an
   index would only help a much larger history;
 - `pg_trgm` is an extension, needs its own approval, adds write cost and index
   storage, and cannot be justified by these numbers;
@@ -322,8 +322,8 @@ generated columns, the exact set in §2, with a versioned normalizer.
 
 The reasoning, in the order the evidence supports it:
 
-1. **It removes the problem.** 450–620× faster than read-time normalization on
-   every query shape and both server versions; 42–51 ms for a full-history
+1. **It removes the problem.** 432–663× faster than read-time normalization on
+   every query shape and both server versions; 42–52 ms for a full-history
    search, 100–114 ms with purchase-group hydration.
 2. **It needs no synchronization at all.** No trigger, no backfill job, no
    invalidation rule, nothing to forget on one of the existing write paths —
@@ -341,7 +341,7 @@ The reasoning, in the order the evidence supports it:
 5. **It changes no read path.** The search query is the join the app already
    performs for every expense (§1).
 
-The accepted costs, both measured: ~0.35 ms per inserted expense on the write
+The accepted costs, both measured: 0.35–0.40 ms per inserted expense on the write
 path, and a one-time 34.5–38.4 s `ACCESS EXCLUSIVE` rewrite per migrated table.
 
 The projection is not rejected on performance — it is rejected because it
