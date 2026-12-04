@@ -1,41 +1,54 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-12-04 · автор витка: Codex · задача: SEARCH-02C_
+_Обновлено: 2026-12-04 · автор витка: Claude · задача: SEARCH-02D.1_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-SEARCH-02A–02C реализуют утверждённый серверный фундамент поиска по всей истории: версионированная STORED-нормализация и read-only RPC с complete-purchase keyset pagination. Обе миграции существуют только в репозитории и disposable PostgreSQL verification; к развёрнутой базе они **не применялись**, приложение RPC пока не вызывает. SEARCH-01 остаётся `Done*`; DUP contributions, BUG-5, остаток BUG-15, FX-LATEST-01 и REPORTS-02.3 сохранены.
+Серверный фундамент поиска по всей истории (SEARCH-02A–02C) и типизированная клиентская граница к нему (SEARCH-02D.1) готовы. Обе миграции существуют только в репозитории и в disposable-PostgreSQL верификации; к развёрнутой базе они **не применялись**, поэтому all-history scope остаётся выключенным, а месячный поиск (SEARCH-01, `Done*`) работает как принято. Клиентская граница ничего не интегрирует в Home: lifecycle запроса — 02D.2, исторический FX — 02D.3, scope-переключатель — 02E. DUP contributions, BUG-5, остаток BUG-15, FX-LATEST-01 и REPORTS-02.3 сохранены.
 
-## Только что сделано
+## Только что сделано (SEARCH-02D.1)
 
-- Добавлена миграция `20261203010000_search_purchases_v1.sql`: `search_purchases_v1(query, pageSize=20, cursor)` возвращает один bounded JSONB с полными day-qualified receipt/manual покупками, matching ids, `ExpenseQueryRow` payload, page-local counts, `hasMore` и полным cursor.
-- Matching повторяет SEARCH-01: запрос один раз проходит `search_normalize_v1`, literal `strpos`, AND всех токенов внутри одной persisted expense, шесть STORED-полей в oracle order, raw-only category names. Blank/whitespace/punctuation запросы не сканируют историю.
-- Group representative и cursor берутся из полной группы в порядке `occurred_on DESC, created_at DESC, id DESC`; страница считает покупки, запрашивает одну лишнюю группу и никогда не режет позиции. Ответ >5000 expense rows/8 MiB и malformed/oversize args падают явно.
-- RPC — `STABLE SECURITY INVOKER`, pinned `search_path`, без dynamic SQL/account input. Matching и hydration повторяют `expenses.user_id = auth.uid()` поверх RLS; relation joins ограничены владельцем/NULL-template category. Effective EXECUTE — только `authenticated`; explicit default grants для `anon`/`service_role` снимаются.
-- Migration verifier применяет цепочку строго хронологически, RPC — после normalization foundation; rollback сначала удаляет RPC. Новый actual-PostgreSQL harness покрывает corpus parity, hydration, keyset, ACL/RLS/errors и 5000-row performance sanity на non-superuser roles.
-- Исправлен runbook: валидный `rows_hint`, combined rewrite/WAL headroom, per-statement timeout vs transaction locks, effective default function grants и dependency-aware rollback. Контракт — `docs/search-historical-rpc.md`.
+- **`lib/db/historicalSearch.ts`** — единственная точка вызова `search_purchases_v1` с серверными аргументами `p_query` / `p_page_size` / `p_cursor` (по умолчанию 20 покупок, максимум 50), на существующем клиенте Supabase; экспортируется через `lib/db/index.ts`. Второго клиента, новых зависимостей и альтернативного движка поиска нет.
+- **Публичный контракт:** `searchPurchaseHistory(request)` → `HistoricalSearchPage` (`groups`, `purchaseCount`, `expenseCount`, `matchingExpenseCount`, `hasMore`, `nextCursor`, `source`), `probeHistoricalSearch(expectedUserId?)` → `HistoricalSearchAvailability`, `HistoricalSearchError` с полем `kind`, плюс типы запроса, курсора, группы и константы пределов. Валидатор конверта экспортирован отдельно (`validateHistoricalSearchPayload`) и используется и в probe.
+- **Ответ RPC — недоверенные данные.** Проверяются: конверт и типы счётчиков, лимит страницы, виды групп, UUID/даты/таймстемпы, все обязательные поля `ExpenseQueryRow`, nullable-отношения, денежные поля (конечные и представимые), идентичность и состав покупки, уникальность expense id в странице, непустой и уникальный `matchingExpenseIds` строго внутри своей покупки, representative как первая позиция контрактного порядка и совпадение его `created_at`, равенство дат позиций дате покупки, «ручная покупка = ровно одна своя позиция», «чековая = только позиции своего чека», отсутствие дублей day-qualified групп, согласованность трёх счётчиков с payload, порядок групп и позиций, согласованность `hasMore`/`nextCursor` и то, что курсор продолжает именно последнюю группу страницы. **Любая невалидная деталь валит всю страницу** — частичная страница неотличима от короткой истории.
+- **Деньги и маппинг:** только `mapExpense`, никакого второго маппера и пересчёта. Malformed сумма **не** превращается в ноль: нечисловое/бесконечное значение валит страницу до маппинга, а валидный ноль и `amount_eur = null` (honest-null анкор) сохраняются. Кастомные трёхбуквенные валюты не отбрасываются. Отсутствующее или невидимое по RLS отношение — это `null`, а не причина потерять собственную трату.
+- **Идентичность покупки:** ключ `receipt:<receiptId>` / `expense:<expenseId>`, дата — отдельная часть презентационной идентичности, поэтому один чек на двух датах остаётся двумя покупками. `matchingExpenses` — подмножество **тех же объектов** `purchase.expenses` по identity, в порядке покупки.
+- **Курсор** из пяти полей (`occurredOn`, `representativeCreatedAt`, `representativeExpenseId`, `kind`, `groupId`) проходит насквозь: не разбирается в `Date` и не сериализуется заново (микросекунды PostgreSQL сохраняются), не пересчитывается из отображаемых значений, не мутируется. Offset-пагинации нет.
+- **Локальные границы:** >512 символов и >16 нормализованных токенов отклоняются **без запроса** и без усечения (токены считает новый `searchQueryTokens` из `lib/expenseSearch.ts` — тонкая обёртка над существующей нормализацией, поведение оракула не менялось). Пустой/пробельный запрос и запрос, нормализующийся в пустоту, дают принятый пустой результат без запроса с пометкой `source: 'local-empty-query'` — это **не** доказательство доступности бэкенда.
+- **Классификация отказов:** `rpc-unavailable` (PGRST202/42883), `foundation-unavailable` (55000), `account` (28000/42501/PGRST301, отсутствие сессии, смена аккаунта), `invalid-argument` (22004/22023 и локальные нарушения границ), `response-too-large` (54000), `network` (всё остальное, включая таймауты 57014), `invalid-response`. Таймаут, ошибка авторизации или сетевой сбой **не** объявляют фичу недоступной. Ошибки никогда не превращаются в пустой успешный результат.
+- **Probe:** `probeHistoricalSearch()` — настоящий bounded round trip с `p_query: ''` и `p_page_size: 1`, который доходит до сервера и проходит его проверки identity и foundation (пустая нормализация короткозамыкается в RPC **после** них). Кеша доступности, автоматического повторного опроса и fallback на нормализацию при чтении нет; локальное короткое замыкание как доказательство доступности не используется.
+- **Привязка к аккаунту:** id читается из сессии (клиентский id не передаётся и не является механизмом авторизации); несовпадение с `expectedUserId` отклоняется до запроса, смена аккаунта во время запроса — до выдачи результата, stale-ответ probe после переключения не относится к новому аккаунту.
+- **Тесты:** `lib/__tests__/historicalSearch.test.ts`, 109 проверок на замоканном клиенте Supabase; восемь из них утверждают *конкретное правило* в тексте ошибки, чтобы тест не проходил из-за срабатывания другой проверки.
 
 ## Состояние origin/main
 
-SEARCH-02C подготовлен одним коммитом `feat(db): add paginated historical purchase search RPC`. Typecheck/Jest, normalization parity и полный migration/RPC/rollback lifecycle прошли в GitHub Actions на PostgreSQL 15 и 17. Deploy и production database access не выполнялись; обе search-миграции остаются только в репозитории.
+Baseline `dff248126db3383d3c6e8e7b5825babfbea41b43` (SEARCH-02C). Один атомарный commit `feat(search): add validated historical search client`; затронуты `lib/db/historicalSearch.ts` (новый), `lib/__tests__/historicalSearch.test.ts` (новый), `lib/db/index.ts`, `lib/expenseSearch.ts` (добавлен экспорт `searchQueryTokens`; нормализация не менялась), `BACKLOG.md`, `HANDOFF.md`, `CHANGELOG.md`. Миграции, схема, RLS, RPC, Home, i18n и зависимости не менялись. Тесты: 66 suites / 1567 тестов.
 
 ## Следующий шаг
 
-После независимого review — SEARCH-02D: typed client wrapper в `lib/db/`, runtime detection RPC + шести колонок и выключение all-history scope при отсутствии фундамента. Не начинать Home switch до отдельного SEARCH-02E.
+**SEARCH-02D.2** — владение запросом и lifecycle: debounce, отмена и единственный владелец результата, накопление страниц по курсору, retry и инвалидация, плюс закрытие асинхронных гонок переключения аккаунта поверх гарантий этой границы. Затем 02D.3 (исторический FX), 02E (scope-переключатель на Home с безопасным выключением при отсутствии фундамента) и 02F (живая проверка). Применение миграций к развёрнутой базе — отдельное решение владельца и предпосылка включения scope.
 
 ## Открытые решения и риски
 
-- Миграции не deployed: до решения владельца all-history scope должен оставаться выключен. Нужны production PostgreSQL/ICU inputs и maintenance-window preflight из runbook.
-- Keyset полон на стабильном dataset, но отдельные RPC calls не образуют snapshot: конкурентные insert/update/delete могут сдвинуть ещё не прочитанные группы.
-- 512 chars / 16 tokens / 50 purchases / 5000 rows / 8 MiB — начальные защитные пределы; менять только по измерениям. Индексов нет; synthetic timing не предсказывает production latency.
-- Category search остаётся raw-only до provenance-safe BUG-5. Клиент, исторические FX, UI scope switch и live Web/Android verification остаются 02D–02F.
-- Bootstrap с Supabase-style roles/grants/RLS — реальный PostgreSQL, но не hosted Supabase/PostgREST integration.
+- **Миграции не deployed.** До решения владельца all-history scope выключен; месячный поиск от него не зависит. Клиент это уже умеет различать (`rpc-unavailable` / `foundation-unavailable`), но решение о выключении принимает потребитель.
+- **Гарантии владения аккаунтом ограничены этой границей:** проверка до запроса и повторная проверка перед выдачей результата. Проверка сессии сама по себе не закрывает все асинхронные гонки переключения аккаунта — удержание результатов между вызовами, отмена и инвалидация принадлежат 02D.2.
+- Отдельные вызовы keyset не образуют snapshot: конкурентные изменения могут двигать или удалять будущие группы. Клиент не утверждает snapshot-консистентность.
+- Пределы 512 символов / 16 токенов / 50 покупок / 5000 строк / 8 MiB — серверные; клиент их повторяет локально, чтобы не тратить запрос, и не усекает ввод.
+- Известные каверзы RPC сохраняются для финальной верификации: performance-фикстура синтетическая (не предсказание продакшн-латентности), а лимит размера ответа проверяется **после** агрегации, поэтому очень широкий запрос может упасть с `54000` вместо усечения — потребителю нужно показать это как ошибку, а не как пустой результат.
+- Category search остаётся raw-only до provenance-safe решения BUG-5.
+- Bootstrap с Supabase-style roles/grants/RLS в CI — реальный PostgreSQL, но не hosted Supabase/PostgREST integration.
+- `FX-LATEST-01` открыт. Остаток `BUG-15`: продуктовый контракт сплит-чека + транзакционное удаление. SEARCH-01 — `Done*`, живая проверка не выполнялась. REPORTS-02.3 — manual verification после Web deploy. BUG-5 открыт.
 
 ## Не трогать
 
-- Не менять frozen `search_normalize_v1`/шесть generated columns; policy change — только v2 + rebuild. Не добавлять fallback с read-time normalization.
-- Не сужать hydrated purchase до matching rows и не заменять day-qualified `(date, kind, id)` bare `coalesce` identity.
-- RPC остаётся `SECURITY INVOKER`, authenticated-only, с explicit owner filter и pinned path; RLS/financial/date/frozen-anchor semantics не менять.
-- Не добавлять offset/global count, FTS/ILIKE/trigram/semantic search, indexes/extensions, TypeScript wrapper или Home UI в SEARCH-02C.
-- Не включать `.env`, `supabase/.temp/*`, production credentials или временные PostgreSQL artifacts в коммиты.
+- Не менять frozen `search_normalize_v1` / шесть generated columns и `search_purchases_v1`; policy change — только v2 + rebuild. Миграции — сгенерированные артефакты.
+- Оракул `lib/expenseSearch.ts` менять нельзя; `searchQueryTokens` — только обёртка над существующей нормализацией и должна ею остаться.
+- Не сужать hydrated purchase до matching rows; не заменять day-qualified идентичность `(date, kind, id)` на bare `coalesce`; `matchingExpenses` обязаны быть теми же объектами, что в `purchase.expenses`.
+- Валидатор ответа не ослаблять и не превращать в «пропустить плохую строку»: страница падает целиком. Ошибки не превращать в пустой успешный результат.
+- Курсор не пересчитывать, не разбирать в `Date` и не сериализовать заново; offset-пагинацию не вводить.
+- Локальное короткое замыкание пустого запроса не использовать как проверку доступности бэкенда; кеш доступности и автоматический polling не вводить; fallback на нормализацию при чтении запрещён.
+- Клиентский account id не отправлять как механизм авторизации; `auth.uid()` — единственный авторитет на сервере.
+- RPC остаётся `SECURITY INVOKER`, authenticated-only, с explicit owner filter и pinned path; RLS, деньги, даты и frozen EUR anchors не трогать.
+- Не добавлять offset/global count, FTS/ILIKE/trigram/semantic search, indexes/extensions, debounce/накопление страниц (это 02D.2) и изменения Home (02E).
+- Не включать `.env`, `supabase/.temp/*` и временные артефакты в коммиты.

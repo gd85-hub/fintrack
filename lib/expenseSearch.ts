@@ -91,6 +91,19 @@ function normalizedFields(values: readonly SearchableValue[]): string {
 }
 
 /**
+ * The normalized tokens of a search query, in order: the same normalization
+ * the index uses, exposed so a caller can apply the server's own query bounds
+ * (token count) and recognize a query that normalizes to nothing without
+ * building a throwaway index. An empty result means "this query matches
+ * nothing by contract", which is why `searchExpenseIndex` returns no rows for
+ * it.
+ */
+export function searchQueryTokens(query: string): string[] {
+  const normalized = normalizeSearchText(query);
+  return normalized === '' ? [] : normalized.split(' ');
+}
+
+/**
  * Builds an immutable-by-contract search snapshot from already-loaded rows.
  * The six Expense display/content fields are normalized exactly once here;
  * the original records are retained by identity and are never copied deeply.
