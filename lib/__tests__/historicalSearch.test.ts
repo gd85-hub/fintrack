@@ -384,23 +384,67 @@ describe('capability probe', () => {
 
 describe('failure classification', () => {
   test.each([
-    ['PGRST202', 'rpc-unavailable'],
-    ['42883', 'rpc-unavailable'],
-    ['55000', 'foundation-unavailable'],
-    ['28000', 'account'],
-    ['42501', 'account'],
-    ['PGRST301', 'account'],
-    ['22004', 'invalid-argument'],
-    ['22023', 'invalid-argument'],
-    ['54000', 'response-too-large'],
-    ['57014', 'network'],
-    ['XX000', 'network'],
-  ])('maps SQLSTATE/PostgREST %s to %s', async (code, kind) => {
-    failWith({ code, message: `failure ${code}` });
+    {
+      label: 'PGRST202 (not in the schema cache)',
+      code: 'PGRST202',
+      message:
+        'Could not find the function public.search_purchases_v1(p_cursor, p_page_size, p_query) in the schema cache',
+      kind: 'rpc-unavailable',
+    },
+    {
+      label: '42883 naming this RPC',
+      code: '42883',
+      message: 'function public.search_purchases_v1(text, integer, jsonb) does not exist',
+      kind: 'rpc-unavailable',
+    },
+    {
+      label: '42883 naming something else',
+      code: '42883',
+      message: 'function public.some_other_helper(text) does not exist',
+      // An unrelated undefined function is a server failure, not proof that
+      // search is not deployed.
+      kind: 'network',
+    },
+    {
+      label: '55000 with the documented foundation message',
+      code: '55000',
+      message: 'Historical search foundation is unavailable.',
+      kind: 'foundation-unavailable',
+    },
+    {
+      label: '55000 for an unrelated object state',
+      code: '55000',
+      message: 'cannot execute this command while the table is being rewritten',
+      kind: 'network',
+    },
+    { label: '28000', code: '28000', message: 'Authenticated account required.', kind: 'account' },
+    { label: '42501', code: '42501', message: 'permission denied for function', kind: 'account' },
+    { label: 'PGRST301', code: 'PGRST301', message: 'JWT expired', kind: 'account' },
+    { label: '22004', code: '22004', message: 'Search query is required.', kind: 'invalid-argument' },
+    {
+      label: '22023',
+      code: '22023',
+      message: 'Search query exceeds 16 normalized tokens.',
+      kind: 'invalid-argument',
+    },
+    {
+      label: '54000',
+      code: '54000',
+      message: 'Search response exceeds 5000 complete expense rows.',
+      kind: 'response-too-large',
+    },
+    {
+      label: '57014 (statement timeout)',
+      code: '57014',
+      message: 'canceling statement due to statement timeout',
+      kind: 'network',
+    },
+    { label: 'XX000', code: 'XX000', message: 'internal error', kind: 'network' },
+  ])('maps $label to $kind', async ({ code, message, kind }) => {
+    failWith({ code, message });
 
     await expectFailure(searchPurchaseHistory({ query: 'mlijeko' }), kind);
   });
-
   test('classifies a thrown transport failure as network', async () => {
     rpcMock.mockImplementation(async () => {
       throw new TypeError('Network request failed');
@@ -682,7 +726,7 @@ describe('successful pages', () => {
       }),
     );
 
-    const page = await searchPurchaseHistory({ query: 'mlijeko' });
+    const page = await searchPurchaseHistory({ query: 'mlijeko', pageSize: 2 });
 
     expect(page.hasMore).toBe(true);
     expect(page.nextCursor).toEqual(cursor);
@@ -1040,56 +1084,74 @@ describe('rejections cite the rule that fired', () => {
   // Without this, a test could pass because some unrelated check rejected the
   // payload first, and the rule it was written for would be untested.
   test.each([
-    [
-      'match outside the purchase',
-      envelope([receiptGroup({ matchingExpenseIds: [MANUAL_ID] })]),
-      'match outside its own expenses',
-    ],
-    [
-      'duplicate day-qualified purchase',
-      envelope([receiptGroup(), receiptGroup()]),
-      'repeats a day-qualified purchase',
-    ],
-    [
-      'expense from another date',
-      envelope([
+    {
+      label: 'match outside the purchase',
+      payload: envelope([receiptGroup({ matchingExpenseIds: [MANUAL_ID] })]),
+      fragment: 'match outside its own expenses',
+    },
+    {
+      label: 'duplicate day-qualified purchase',
+      payload: envelope([receiptGroup(), receiptGroup()]),
+      fragment: 'repeats a day-qualified purchase',
+    },
+    {
+      label: 'expense from another date',
+      payload: envelope([
         receiptGroup({
           expenses: [
             expenseRow(),
-            expenseRow({ id: EXPENSE_TWO, occurred_on: '2026-12-01', created_at: CREATED_EARLY }),
+            expenseRow({
+              id: EXPENSE_TWO,
+              occurred_on: '2026-12-01',
+              created_at: CREATED_EARLY,
+            }),
           ],
         }),
       ]),
-      'expense from another date',
-    ],
-    [
-      'manual purchase with two expenses',
-      envelope([
+      fragment: 'expense from another date',
+    },
+    {
+      label: 'manual purchase with two expenses',
+      payload: envelope([
         manualGroup({
           expenses: [
-            expenseRow({ id: MANUAL_ID, receipt_id: null, occurred_on: '2026-12-02', created_at: CREATED_LATE }),
-            expenseRow({ id: EXPENSE_TWO, receipt_id: null, occurred_on: '2026-12-02', created_at: CREATED_EARLY }),
+            expenseRow({
+              id: MANUAL_ID,
+              receipt_id: null,
+              occurred_on: '2026-12-02',
+              created_at: CREATED_LATE,
+            }),
+            expenseRow({
+              id: EXPENSE_TWO,
+              receipt_id: null,
+              occurred_on: '2026-12-02',
+              created_at: CREATED_EARLY,
+            }),
           ],
           representativeCreatedAt: CREATED_LATE,
         }),
       ]),
-      'exactly one expense',
-    ],
-    [
-      'foreign receipt member',
-      envelope([
+      fragment: 'exactly one expense',
+    },
+    {
+      label: 'foreign receipt member',
+      payload: envelope([
         receiptGroup({
           expenses: [
             expenseRow(),
-            expenseRow({ id: EXPENSE_TWO, receipt_id: MANUAL_ID, created_at: CREATED_EARLY }),
+            expenseRow({
+              id: EXPENSE_TWO,
+              receipt_id: MANUAL_ID,
+              created_at: CREATED_EARLY,
+            }),
           ],
         }),
       ]),
-      'another receipt',
-    ],
-    [
-      'cursor that is not the final group',
-      envelope([receiptGroup()], {
+      fragment: 'another receipt',
+    },
+    {
+      label: 'cursor that is not the final group',
+      payload: envelope([receiptGroup()], {
         hasMore: true,
         nextCursor: {
           occurredOn: '2026-12-03',
@@ -1099,25 +1161,395 @@ describe('rejections cite the rule that fired', () => {
           groupId: MANUAL_ID,
         },
       }),
-    'does not continue from its final purchase',
-    ],
-    [
-      'count disagreement',
-      envelope([receiptGroup()], { expenseCount: 9 }),
-      'expenseCount disagrees',
-    ],
-    [
-      'malformed amount',
-      envelope([receiptGroup({ expenses: [expenseRow({ original_amount: 'abc' })] })]),
-      'not a finite amount',
-    ],
-  ])('%s', async (_label, payload, fragment) => {
+      fragment: 'does not continue from its final purchase',
+      // A full page, so the partial-page rule cannot fire first.
+      pageSize: 1,
+    },
+    {
+      label: 'count disagreement',
+      payload: envelope([receiptGroup()], { expenseCount: 9 }),
+      fragment: 'expenseCount disagrees',
+    },
+    {
+      label: 'malformed amount',
+      payload: envelope([
+        receiptGroup({ expenses: [expenseRow({ original_amount: 'abc' })] }),
+      ]),
+      fragment: 'not a numeric(18,2) decimal value',
+    },
+    {
+      label: 'oversized hydrated page',
+      payload: envelope([receiptGroup()], { expenseCount: 5001 }),
+      fragment: 'exceeds 5000 hydrated expense rows',
+    },
+    {
+      label: 'partial page claiming more',
+      payload: envelope([receiptGroup()], {
+        hasMore: true,
+        nextCursor: {
+          occurredOn: '2026-12-03',
+          representativeCreatedAt: CREATED_LATE,
+          representativeExpenseId: EXPENSE_ONE,
+          kind: 'receipt',
+          groupId: RECEIPT_ID,
+        },
+      }),
+      fragment: 'more pages for a partial page',
+    },
+    {
+      label: 'missing nextCursor field',
+      payload: (() => {
+        const page = envelope([receiptGroup()]) as Record<string, unknown>;
+        delete page.nextCursor;
+        return page;
+      })(),
+      fragment: 'missing nextCursor',
+    },
+  ])('$label', async ({ payload, fragment, pageSize }) => {
     resolveWith(payload);
 
     const failure = await expectFailure(
-      searchPurchaseHistory({ query: 'mlijeko' }),
+      searchPurchaseHistory({ query: 'mlijeko', pageSize }),
       'invalid-response',
     );
     expect(failure.message).toContain(fragment);
+  });
+});
+
+describe('SEARCH-02D.1.1 — closed validation gaps', () => {
+  // Each case below passed the previous validator and now fails the page.
+  describe('monetary values', () => {
+    test.each([
+      { label: 'an empty string', amount: '' },
+      { label: 'a whitespace-only string', amount: '   ' },
+      { label: 'a hexadecimal string', amount: '0x10' },
+      { label: 'an exponent string', amount: '1e3' },
+      { label: 'a leading-plus string', amount: '+1.00' },
+      { label: 'a thousands separator', amount: '1,00' },
+      { label: 'three fraction digits', amount: '1.005' },
+      { label: 'a value too large for safe cents', amount: '99999999999999999.99' },
+      { label: 'a number too large for safe cents', amount: 1e17 },
+      { label: 'a negative original amount', amount: '-1.00' },
+    ])('rejects $label as original_amount', async ({ amount }) => {
+      resolveWith(
+        envelope([
+          receiptGroup({ expenses: [expenseRow({ original_amount: amount })] }),
+        ]),
+      );
+
+      await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko' }),
+        'invalid-response',
+      );
+    });
+
+    test('rejects a converted column with an unsafe magnitude', async () => {
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [expenseRow({ amount_rsd: '99999999999999999.99' })],
+          }),
+        ]),
+      );
+
+      await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko' }),
+        'invalid-response',
+      );
+    });
+
+    test('accepts a negative converted column, which the schema allows', async () => {
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [
+              expenseRow({ amount_rsd: '-12.00' }),
+              expenseRow({ id: EXPENSE_TWO, created_at: CREATED_EARLY }),
+            ],
+          }),
+        ]),
+      );
+
+      const page = await searchPurchaseHistory({ query: 'mlijeko' });
+
+      expect(page.groups[0]?.purchase.expenses[0]?.amountRsdCents).toBe(-1200);
+    });
+
+    test.each([
+      { label: 'a plain decimal string', amount: '129.99', cents: 12999 },
+      { label: 'a JSON number', amount: 129.99, cents: 12999 },
+      { label: 'an integer string', amount: '130', cents: 13000 },
+      { label: 'one fraction digit', amount: '0.5', cents: 50 },
+      { label: 'zero', amount: '0.00', cents: 0 },
+      { label: 'a large but safe amount', amount: '12345678901.23', cents: 1234567890123 },
+    ])('still accepts $label', async ({ amount, cents }) => {
+      resolveWith(
+        envelope([
+          receiptGroup({ expenses: [expenseRow({ original_amount: amount })] }),
+        ]),
+      );
+
+      const page = await searchPurchaseHistory({ query: 'mlijeko' });
+
+      expect(page.groups[0]?.purchase.expenses[0]?.originalAmountCents).toBe(
+        cents,
+      );
+    });
+  });
+
+  describe('query length in Unicode characters', () => {
+    test('accepts 512 BMP characters', async () => {
+      resolveWith(EMPTY_ENVELOPE);
+
+      await searchPurchaseHistory({ query: 'é'.repeat(512) });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+    });
+
+    test('rejects 513 BMP characters', async () => {
+      await expectFailure(
+        searchPurchaseHistory({ query: 'é'.repeat(513) }),
+        'invalid-argument',
+      );
+      expect(rpcMock).not.toHaveBeenCalled();
+    });
+
+    test('accepts 512 supplementary-plane characters (1024 UTF-16 units)', async () => {
+      resolveWith(EMPTY_ENVELOPE);
+      // Deseret capital letters normalize to lowercase letters, so the query
+      // still reaches the length check with non-empty tokens.
+      const query = '𐐃'.repeat(512);
+      expect(query.length).toBe(1024);
+
+      await searchPurchaseHistory({ query });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+      expect(rpcMock.mock.calls[0]?.[1]).toMatchObject({ p_query: query });
+    });
+
+    test('rejects 513 supplementary-plane characters', async () => {
+      await expectFailure(
+        searchPurchaseHistory({ query: '𐐃'.repeat(513) }),
+        'invalid-argument',
+      );
+      expect(rpcMock).not.toHaveBeenCalled();
+    });
+
+    test('counts mixed BMP and supplementary input by character', async () => {
+      resolveWith(EMPTY_ENVELOPE);
+      const mixed = `${'𐐃'.repeat(256)}${'é'.repeat(256)}`;
+      expect([...mixed].length).toBe(512);
+      expect(mixed.length).toBe(768);
+
+      await searchPurchaseHistory({ query: mixed });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+    });
+
+    test('rejects a NUL character, which PostgreSQL text cannot hold', async () => {
+      const failure = await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko\u0000' }),
+        'invalid-argument',
+      );
+      expect(failure.message).toContain('NUL');
+      expect(rpcMock).not.toHaveBeenCalled();
+    });
+
+    test('rejects an unpaired surrogate', async () => {
+      const failure = await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko\ud800' }),
+        'invalid-argument',
+      );
+      expect(failure.message).toContain('surrogate');
+      expect(rpcMock).not.toHaveBeenCalled();
+    });
+
+    test('a valid surrogate pair is not mistaken for an unpaired one', async () => {
+      resolveWith(EMPTY_ENVELOPE);
+
+      await searchPurchaseHistory({ query: 'mlijeko 🥛' });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('cursor validation', () => {
+    const base: HistoricalSearchCursor = {
+      occurredOn: '2026-12-03',
+      representativeCreatedAt: CREATED_LATE,
+      representativeExpenseId: EXPENSE_ONE,
+      kind: 'receipt',
+      groupId: RECEIPT_ID,
+    };
+
+    test.each([
+      { label: 'a timestamp without a zone', cursor: { ...base, representativeCreatedAt: '2026-12-03T10:00:00' } },
+      { label: 'a date instead of a timestamp', cursor: { ...base, representativeCreatedAt: '2026-12-03' } },
+      { label: 'free text', cursor: { ...base, representativeCreatedAt: 'later today' } },
+      { label: 'an extra field', cursor: { ...base, extra: 'x' } },
+      {
+        label: 'an inconsistent manual identity',
+        cursor: { ...base, kind: 'expense', groupId: MANUAL_ID },
+      },
+    ])('rejects $label before requesting', async ({ cursor }) => {
+      await expectFailure(
+        searchPurchaseHistory({
+          query: 'mlijeko',
+          cursor: cursor as unknown as HistoricalSearchCursor,
+        }),
+        'invalid-argument',
+      );
+      expect(rpcMock).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      ['Z', '2026-12-03T10:00:00.123456Z'],
+      ['an offset', '2026-12-03T10:00:00.123456+01:00'],
+      ['no fraction', '2026-12-03T10:00:00+00:00'],
+      ['a space separator', '2026-12-03 10:00:00.123456+00:00'],
+    ])('accepts a valid timestamp with %s and passes it unchanged', async (
+      _label,
+      representativeCreatedAt,
+    ) => {
+      resolveWith(EMPTY_ENVELOPE);
+      const cursor = { ...base, representativeCreatedAt };
+
+      await searchPurchaseHistory({ query: 'mlijeko', cursor });
+
+      expect(
+        (rpcMock.mock.calls[0]?.[1] as { p_cursor: HistoricalSearchCursor })
+          .p_cursor.representativeCreatedAt,
+      ).toBe(representativeCreatedAt);
+    });
+
+    test('accepts a consistent manual cursor', async () => {
+      resolveWith(EMPTY_ENVELOPE);
+
+      await searchPurchaseHistory({
+        query: 'mlijeko',
+        cursor: { ...base, kind: 'expense', groupId: MANUAL_ID, representativeExpenseId: MANUAL_ID },
+      });
+
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('timestamp ordering', () => {
+    test('treats the same instant in different zones as equal', async () => {
+      // 10:00:00.123456+00:00 and 11:00:00.123456+01:00 are one instant, so
+      // the id tie-breaker decides. A raw string comparison got this wrong.
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [
+              expenseRow({ id: EXPENSE_TWO, created_at: '2026-12-03T10:00:00.123456+00:00' }),
+              expenseRow({ id: EXPENSE_ONE, created_at: '2026-12-03T11:00:00.123456+01:00' }),
+            ],
+            representativeExpenseId: EXPENSE_TWO,
+            representativeCreatedAt: '2026-12-03T10:00:00.123456+00:00',
+            matchingExpenseIds: [EXPENSE_TWO],
+          }),
+        ]),
+      );
+
+      const page = await searchPurchaseHistory({ query: 'mlijeko' });
+
+      expect(page.groups[0]?.purchase.expenses.map((item) => item.id)).toEqual([
+        EXPENSE_TWO,
+        EXPENSE_ONE,
+      ]);
+    });
+
+    test('still rejects an out-of-order pair across zones', async () => {
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [
+              expenseRow({ id: EXPENSE_ONE, created_at: '2026-12-03T09:00:00.000000+00:00' }),
+              expenseRow({ id: EXPENSE_TWO, created_at: '2026-12-03T11:00:00.000000+01:00' }),
+            ],
+            representativeCreatedAt: '2026-12-03T09:00:00.000000+00:00',
+          }),
+        ]),
+      );
+
+      await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko' }),
+        'invalid-response',
+      );
+    });
+
+    test('orders by microseconds within the same millisecond', async () => {
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [
+              expenseRow({ id: EXPENSE_ONE, created_at: '2026-12-03T10:00:00.123999+00:00' }),
+              expenseRow({ id: EXPENSE_TWO, created_at: '2026-12-03T10:00:00.123001+00:00' }),
+            ],
+            representativeCreatedAt: '2026-12-03T10:00:00.123999+00:00',
+          }),
+        ]),
+      );
+
+      const page = await searchPurchaseHistory({ query: 'mlijeko' });
+
+      expect(page.groups[0]?.purchase.expenses).toHaveLength(2);
+    });
+
+    test('rejects a response timestamp without an explicit zone', async () => {
+      resolveWith(
+        envelope([
+          receiptGroup({
+            expenses: [expenseRow({ created_at: '2026-12-03T10:00:00.123456' })],
+            representativeCreatedAt: '2026-12-03T10:00:00.123456',
+          }),
+        ]),
+      );
+
+      await expectFailure(
+        searchPurchaseHistory({ query: 'mlijeko' }),
+        'invalid-response',
+      );
+    });
+  });
+
+  describe('capability probe', () => {
+    test('refuses a non-empty probe response as proof of capability', async () => {
+      resolveWith(envelope([receiptGroup()]));
+
+      const availability = await probeHistoricalSearch();
+
+      expect(availability.available).toBe(false);
+      expect(availability.reason).toBe('invalid-response');
+    });
+
+    test('refuses a probe response claiming more pages', async () => {
+      resolveWith({
+        ...EMPTY_ENVELOPE,
+        hasMore: true,
+        nextCursor: {
+          occurredOn: '2026-12-03',
+          representativeCreatedAt: CREATED_LATE,
+          representativeExpenseId: EXPENSE_ONE,
+          kind: 'receipt',
+          groupId: RECEIPT_ID,
+        },
+      });
+
+      const availability = await probeHistoricalSearch();
+
+      expect(availability.available).toBe(false);
+      expect(availability.reason).toBe('invalid-response');
+    });
+
+    test('refuses a malformed probe response', async () => {
+      resolveWith({ purchases: 'none' });
+
+      const availability = await probeHistoricalSearch();
+
+      expect(availability.available).toBe(false);
+      expect(availability.reason).toBe('invalid-response');
+    });
   });
 });

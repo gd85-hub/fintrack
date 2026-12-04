@@ -1,7 +1,7 @@
 import { searchQueryTokens } from '../expenseSearch';
 import { parseLocalISO } from '../dates';
 import type { PurchaseUnit } from '../homePurchaseGrouping';
-import { normalizeCurrencyCode } from '../money';
+import { normalizeCurrencyCode, roundHalfUp } from '../money';
 import { supabase } from '../supabase';
 import {
   authenticatedUserId,
@@ -39,6 +39,19 @@ export const HISTORICAL_SEARCH_MAX_QUERY_LENGTH = 512;
 export const HISTORICAL_SEARCH_MAX_QUERY_TOKENS = 16;
 
 const RPC_NAME = 'search_purchases_v1';
+
+/** The RPC's own wording when its normalization foundation is missing. */
+const FOUNDATION_UNAVAILABLE_MESSAGE =
+  'Historical search foundation is unavailable.';
+
+/**
+ * The server refuses to build a response holding more than this many
+ * hydrated expense rows. It also enforces an 8 MiB serialized limit, which
+ * is a **server-side guarantee only**: re-serializing the parsed JSON here
+ * would not reproduce PostgreSQL’s bytes, so this client deliberately does
+ * not pretend to check it.
+ */
+const HISTORICAL_SEARCH_MAX_RESPONSE_ROWS = 5000;
 
 export type HistoricalPurchaseKind = 'receipt' | 'expense';
 
@@ -160,13 +173,17 @@ function classifyPostgrestError(
   const code = error.code ?? null;
   const message = error.message ?? 'Historical search request failed.';
 
-  // PGRST202: function not found in the schema cache. 42883: undefined
-  // function, which a direct SQL path can surface instead.
-  if (code === 'PGRST202' || code === '42883') {
+  const mentionsRpc = message.includes(RPC_NAME);
+  // PGRST202 is PostgREST's "function not in the schema cache". 42883 is
+  // undefined_function, which could also be raised by something else inside a
+  // function body, so it only counts when it names this RPC.
+  if (code === 'PGRST202' || (code === '42883' && mentionsRpc)) {
     return new HistoricalSearchError('rpc-unavailable', message, { code });
   }
-  // The RPC's own catalog check: normalizer or stored columns missing.
-  if (code === '55000') {
+  // 55000 is object_not_in_prerequisite_state, which PostgreSQL also raises
+  // for unrelated reasons; only the RPC's own documented message means the
+  // normalization foundation is missing.
+  if (code === '55000' && message.includes(FOUNDATION_UNAVAILABLE_MESSAGE)) {
     return new HistoricalSearchError('foundation-unavailable', message, {
       code,
     });
@@ -224,24 +241,42 @@ function resolvePageSize(pageSize: number | undefined): number {
   return pageSize;
 }
 
-/** Validates the cursor's shape without copying or mutating it. */
+const CURSOR_FIELDS: readonly (keyof HistoricalSearchCursor)[] = [
+  'occurredOn',
+  'representativeCreatedAt',
+  'representativeExpenseId',
+  'kind',
+  'groupId',
+];
+
+/**
+ * Validates a cursor the caller is about to send, to the same rules the RPC
+ * applies, and without copying or mutating it. The RPC counts the keys, so an
+ * extra field is rejected here too rather than failing a round trip.
+ */
 function validateCursor(
   cursor: HistoricalSearchCursor | null | undefined,
 ): HistoricalSearchCursor | null {
   if (cursor === undefined || cursor === null) {
     return null;
   }
-  const fields: readonly (keyof HistoricalSearchCursor)[] = [
-    'occurredOn',
-    'representativeCreatedAt',
-    'representativeExpenseId',
-    'kind',
-    'groupId',
-  ];
-  for (const field of fields) {
-    if (typeof cursor[field] !== 'string' || cursor[field].length === 0) {
+  if (typeof cursor !== 'object' || Array.isArray(cursor)) {
+    throw invalid('Search cursor must be an object.');
+  }
+  const keys = Object.keys(cursor);
+  for (const field of CURSOR_FIELDS) {
+    if (!keys.includes(field)) {
       throw invalid(`Search cursor is missing ${field}.`);
     }
+    if (typeof cursor[field] !== 'string' || cursor[field].length === 0) {
+      throw invalid(`Search cursor ${field} must be a non-empty string.`);
+    }
+  }
+  const extra = keys.filter(
+    (key) => !CURSOR_FIELDS.includes(key as keyof HistoricalSearchCursor),
+  );
+  if (extra.length > 0) {
+    throw invalid(`Search cursor has unexpected fields: ${extra.join(', ')}.`);
   }
   if (cursor.kind !== 'receipt' && cursor.kind !== 'expense') {
     throw invalid('Search cursor has an unknown purchase kind.');
@@ -249,8 +284,19 @@ function validateCursor(
   if (parseLocalISO(cursor.occurredOn) === null) {
     throw invalid('Search cursor has an invalid date.');
   }
+  if (parseTimestamp(cursor.representativeCreatedAt) === null) {
+    // A timestamp without an explicit zone would be read against the device's
+    // local time, which is not what the server issued.
+    throw invalid(
+      'Search cursor representativeCreatedAt must be a timestamp with an explicit time zone.',
+    );
+  }
   if (!isUuid(cursor.representativeExpenseId) || !isUuid(cursor.groupId)) {
     throw invalid('Search cursor has an invalid identifier.');
+  }
+  if (cursor.kind === 'expense' && cursor.groupId !== cursor.representativeExpenseId) {
+    // A manual purchase is its own expense, so the two ids cannot disagree.
+    throw invalid('Search cursor has an inconsistent manual purchase identity.');
   }
   return cursor;
 }
@@ -284,13 +330,56 @@ function isLocalDate(value: unknown): value is string {
   return typeof value === 'string' && parseLocalISO(value) !== null;
 }
 
-/** A timestamp is only read, never re-serialized: precision must survive. */
+/**
+ * A PostgreSQL timestamptz, split so two of them can be compared without
+ * losing sub-millisecond precision and without a date dependency.
+ *
+ * An explicit zone is required: the RPC always emits one, and a value without
+ * it would be interpreted against the device's local zone.
+ */
+const TIMESTAMP_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})$/u;
+
+type TimestampParts = Readonly<{ millis: number; subMilli: number }>;
+
+function parseTimestamp(value: unknown): TimestampParts | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = TIMESTAMP_PATTERN.exec(value);
+  if (!match) {
+    return null;
+  }
+  const [, date, time, fraction = '', zone] = match;
+  // Nanosecond resolution: milliseconds go to Date, the rest is compared
+  // separately so microseconds survive.
+  const padded = fraction.padEnd(9, '0');
+  const offset = zone === 'Z' ? 'Z' : zone?.replace(/^([+-]\d{2})(\d{2})$/u, '$1:$2');
+  const millis = Date.parse(`${date}T${time}.${padded.slice(0, 3)}${offset}`);
+  if (!Number.isFinite(millis)) {
+    return null;
+  }
+  return { millis, subMilli: Number(padded.slice(3)) };
+}
+
 function isTimestamp(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    !Number.isNaN(Date.parse(value))
-  );
+  return parseTimestamp(value) !== null;
+}
+
+/** -1, 0 or 1 for two timestamps, honouring offset and sub-millisecond digits. */
+function compareTimestamps(left: string, right: string): number {
+  const first = parseTimestamp(left);
+  const second = parseTimestamp(right);
+  if (!first || !second) {
+    malformed('Timestamp is not a PostgreSQL timestamptz.');
+  }
+  if (first.millis !== second.millis) {
+    return first.millis < second.millis ? -1 : 1;
+  }
+  if (first.subMilli !== second.subMilli) {
+    return first.subMilli < second.subMilli ? -1 : 1;
+  }
+  return 0;
 }
 
 function isCount(value: unknown): value is number {
@@ -302,18 +391,31 @@ function malformed(message: string): never {
 }
 
 /**
- * A monetary column: a finite number or numeric string, or null where the
- * schema allows it. Validated before mapping, so a malformed amount fails the
- * page instead of becoming a silent zero. A legitimate 0 and a legitimate
- * null EUR anchor both pass.
+ * The decimal shape `numeric(18,2)` can actually produce: an optional sign,
+ * digits, and at most two fraction digits. Anything else — an empty or
+ * whitespace string, `0x10`, `1e21`, `Infinity`, three decimals — is not a
+ * value this schema emits, and `Number()` would happily turn several of them
+ * into plausible amounts.
+ */
+const DECIMAL_PATTERN = /^-?\d+(?:\.\d{1,2})?$/u;
+
+/**
+ * A monetary column. Validated before mapping, so a malformed amount fails the
+ * page instead of becoming a silent zero or a rounded-away cent. A legitimate
+ * 0 and a legitimate null EUR anchor both pass.
+ *
+ * The cents are computed with the shared policy (`roundHalfUp(value * 100)`,
+ * exactly what `decimalToCents` does) only to check that they are finite and
+ * safe; `mapExpense` remains the only mapper, and this never produces an
+ * Expense field.
  */
 function validateMoney(
   value: unknown,
   field: string,
-  nullable: boolean,
+  options: Readonly<{ nullable: boolean; nonNegative?: boolean }>,
 ): void {
   if (value === null) {
-    if (!nullable) {
+    if (!options.nullable) {
       malformed(`Expense ${field} must not be null.`);
     }
     return;
@@ -321,9 +423,29 @@ function validateMoney(
   if (typeof value !== 'number' && typeof value !== 'string') {
     malformed(`Expense ${field} has an unsupported type.`);
   }
-  const numeric = typeof value === 'number' ? value : Number(value);
+  // A JSON number is compared in its own decimal form: 1e21 and NaN print in
+  // shapes the pattern rejects, and a 17-digit double would fail the safe-cent
+  // check below anyway.
+  const text = typeof value === 'number' ? String(value) : value;
+  if (!DECIMAL_PATTERN.test(text)) {
+    malformed(
+      `Expense ${field} is not a numeric(18,2) decimal value.`,
+    );
+  }
+  const numeric = Number(text);
   if (!Number.isFinite(numeric)) {
     malformed(`Expense ${field} is not a finite amount.`);
+  }
+  const cents = roundHalfUp(numeric * 100);
+  if (!Number.isSafeInteger(cents)) {
+    malformed(
+      `Expense ${field} does not fit in a safe integer number of cents.`,
+    );
+  }
+  if (options.nonNegative === true && cents < 0) {
+    // expenses.original_amount carries a `>= 0` check constraint; the
+    // converted columns deliberately carry none, so none is invented here.
+    malformed(`Expense ${field} must not be negative.`);
   }
 }
 
@@ -381,7 +503,10 @@ function validateExpenseRow(value: unknown): ExpenseQueryRow {
   if (value.merchant_id !== null && !isUuid(value.merchant_id)) {
     malformed('Expense merchant_id must be a uuid or null.');
   }
-  validateMoney(value.original_amount, 'original_amount', false);
+  validateMoney(value.original_amount, 'original_amount', {
+    nullable: false,
+    nonNegative: true,
+  });
   if (
     typeof value.original_currency !== 'string' ||
     normalizeCurrencyCode(value.original_currency) === null
@@ -390,9 +515,9 @@ function validateExpenseRow(value: unknown): ExpenseQueryRow {
     // supported and must not be rejected here.
     malformed('Expense original_currency must be a three-letter code.');
   }
-  validateMoney(value.amount_rsd, 'amount_rsd', true);
-  validateMoney(value.amount_usd, 'amount_usd', true);
-  validateMoney(value.amount_eur, 'amount_eur', true);
+  validateMoney(value.amount_rsd, 'amount_rsd', { nullable: true });
+  validateMoney(value.amount_usd, 'amount_usd', { nullable: true });
+  validateMoney(value.amount_eur, 'amount_eur', { nullable: true });
   if (value.fx_rate_date !== null && !isLocalDate(value.fx_rate_date)) {
     malformed('Expense fx_rate_date must be a calendar date or null.');
   }
@@ -443,7 +568,14 @@ function validateCursorPayload(value: unknown): HistoricalSearchCursor {
   };
 }
 
-/** `true` when `left` sorts at or before `right` under the group keyset. */
+/**
+ * `true` when `left` sorts at or before `right` under the group keyset
+ * (`date DESC, created_at DESC, id DESC`).
+ *
+ * Timestamps are compared through `compareTimestamps`, so a different zone
+ * offset or a different number of fractional digits cannot be mistaken for a
+ * different instant — a raw string comparison got both wrong.
+ */
 function groupOrderHolds(
   left: Readonly<{ occurredOn: string; createdAt: string; expenseId: string }>,
   right: Readonly<{ occurredOn: string; createdAt: string; expenseId: string }>,
@@ -451,15 +583,9 @@ function groupOrderHolds(
   if (left.occurredOn !== right.occurredOn) {
     return left.occurredOn > right.occurredOn;
   }
-  const leftTime = Date.parse(left.createdAt);
-  const rightTime = Date.parse(right.createdAt);
-  if (leftTime !== rightTime) {
-    return leftTime > rightTime;
-  }
-  if (left.createdAt !== right.createdAt) {
-    // Equal to the millisecond but textually different: sub-millisecond
-    // precision decides, and string order is the only thing available.
-    return left.createdAt > right.createdAt;
+  const byTime = compareTimestamps(left.createdAt, right.createdAt);
+  if (byTime !== 0) {
+    return byTime > 0;
   }
   return left.expenseId >= right.expenseId;
 }
@@ -627,8 +753,18 @@ export function validateHistoricalSearchPayload(
   if (typeof payload.hasMore !== 'boolean') {
     malformed('Search response hasMore must be a boolean.');
   }
+  if (!('nextCursor' in payload)) {
+    malformed('Search response is missing nextCursor.');
+  }
   if (payload.purchases.length > requestedPageSize) {
     malformed('Search response returned more purchases than requested.');
+  }
+  if (payload.expenseCount > HISTORICAL_SEARCH_MAX_RESPONSE_ROWS) {
+    // Refused before the groups are mapped: the server would not have built
+    // this page, so there is nothing worth hydrating.
+    malformed(
+      `Search response exceeds ${HISTORICAL_SEARCH_MAX_RESPONSE_ROWS} hydrated expense rows.`,
+    );
   }
   if (payload.purchases.length !== payload.purchaseCount) {
     malformed('Search response purchaseCount disagrees with its payload.');
@@ -700,6 +836,10 @@ export function validateHistoricalSearchPayload(
     const last = groups[groups.length - 1];
     if (!last) {
       malformed('Search response claims more pages for an empty page.');
+    }
+    if (groups.length !== requestedPageSize) {
+      // The RPC only reports more pages after filling the requested one.
+      malformed('Search response claims more pages for a partial page.');
     }
     if (
       nextCursor.occurredOn !== last.occurredOn ||
@@ -814,10 +954,22 @@ export async function searchPurchaseHistory(
     const pageSize = resolvePageSize(request.pageSize);
     const cursor = validateCursor(request.cursor);
 
-    if (query.length > HISTORICAL_SEARCH_MAX_QUERY_LENGTH) {
+    // PostgreSQL's char_length counts Unicode characters; JavaScript's
+    // String#length counts UTF-16 code units, so a supplementary-plane
+    // character would otherwise count twice and a valid query be refused.
+    const characterCount = [...query].length;
+    if (characterCount > HISTORICAL_SEARCH_MAX_QUERY_LENGTH) {
       throw invalid(
         `Search query exceeds ${HISTORICAL_SEARCH_MAX_QUERY_LENGTH} characters.`,
       );
+    }
+    // PostgreSQL text holds neither NUL nor an unpaired surrogate; sending
+    // either produces an opaque server error instead of a result.
+    if (query.includes('\u0000')) {
+      throw invalid('Search query contains a NUL character.');
+    }
+    if (/[\ud800-\udfff]/u.test(query)) {
+      throw invalid('Search query contains an unpaired surrogate.');
     }
 
     // SEARCH-01's contract: a blank query does not retrieve history at all.
@@ -874,7 +1026,19 @@ export async function probeHistoricalSearch(
     // A capability answer that arrives after an account switch is stale and
     // must not be attributed to the new account.
     await assertSameAccount(userId);
-    validateHistoricalSearchPayload(data, 1);
+    const page = validateHistoricalSearchPayload(data, 1);
+    if (
+      page.groups.length > 0 ||
+      page.purchaseCount !== 0 ||
+      page.expenseCount !== 0 ||
+      page.matchingExpenseCount !== 0 ||
+      page.hasMore ||
+      page.nextCursor !== null
+    ) {
+      // An empty query cannot match anything, so a page here means the answer
+      // did not come from this contract and proves nothing about it.
+      malformed('Capability probe returned a non-empty page.');
+    }
     return { available: true, reason: null, message: null };
   } catch (error: unknown) {
     const failure = classifyThrown(error);
