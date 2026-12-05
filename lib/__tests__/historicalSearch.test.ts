@@ -208,6 +208,22 @@ describe('request contract', () => {
     expect(rpcMock.mock.calls[0]?.[1]).toMatchObject({ p_page_size: 50 });
   });
 
+  test('passes an optional AbortSignal to the Supabase RPC builder', async () => {
+    const abortSignal = jest.fn(async () => ({
+      data: EMPTY_ENVELOPE,
+      error: null,
+    }));
+    rpcMock.mockReturnValue({ abortSignal } as unknown as Promise<unknown>);
+    const controller = new AbortController();
+
+    await searchPurchaseHistory({
+      query: 'mlijeko',
+      signal: controller.signal,
+    });
+
+    expect(abortSignal).toHaveBeenCalledWith(controller.signal);
+  });
+
   test.each([0, -1, 51, 2.5, Number.NaN])(
     'rejects page size %p locally, without a request',
     async (pageSize) => {
@@ -1257,6 +1273,26 @@ describe('SEARCH-02D.1.1 — closed validation gaps', () => {
         'invalid-response',
       );
     });
+
+    test.each([
+      ['original_amount', { original_amount: '70368744177664.01' }],
+      ['amount_rsd', { amount_rsd: '-70368744177664.01' }],
+    ])(
+      'rejects a safe-integer but inexact %s cent conversion',
+      async (_field, overrides) => {
+        resolveWith(
+          envelope([
+            receiptGroup({ expenses: [expenseRow(overrides)] }),
+          ]),
+        );
+
+        const failure = await expectFailure(
+          searchPurchaseHistory({ query: 'mlijeko' }),
+          'invalid-response',
+        );
+        expect(failure.message).toContain('exact integer cents');
+      },
+    );
 
     test('accepts a negative converted column, which the schema allows', async () => {
       resolveWith(

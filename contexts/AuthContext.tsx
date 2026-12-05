@@ -4,6 +4,7 @@ import {
   type PropsWithChildren,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 
@@ -38,6 +39,8 @@ type DeleteAccountResponse =
 type AuthContextValue = {
   session: Session | null;
   user: User | null;
+  /** Changes on every real account identity transition, even A → B → A. */
+  accountGeneration: number;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<AuthResult>;
   signUp: (email: string, password: string) => Promise<SignUpResult>;
@@ -51,15 +54,34 @@ const AuthContext = createContext<AuthContextValue | undefined>(undefined);
 
 export function AuthProvider({ children }: PropsWithChildren) {
   const [session, setSession] = useState<Session | null>(null);
+  const [accountGeneration, setAccountGeneration] = useState(0);
   const [loading, setLoading] = useState(true);
+  const accountIdentityRef = useRef<string | null | undefined>(undefined);
   const sessionUserId = session?.user.id;
   const user = session?.user ?? null;
 
+  function applySession(nextSession: Session | null): void {
+    const nextIdentity = nextSession?.user.id ?? null;
+    if (accountIdentityRef.current === undefined) {
+      accountIdentityRef.current = nextIdentity;
+    } else if (accountIdentityRef.current !== nextIdentity) {
+      // The ref advances synchronously inside the auth callback. React may
+      // batch A → B → A renders, but the generation still advances twice.
+      accountIdentityRef.current = nextIdentity;
+      setAccountGeneration((generation) => generation + 1);
+    }
+    setSession(nextSession);
+  }
+
   useEffect(() => {
     let active = true;
+    let authEventSeen = false;
 
     void supabase.auth.getSession().then(({ data, error }) => {
-      if (!active) {
+      // onAuthStateChange may win the race with this restoration read. Once an
+      // auth event has supplied the newer truth, never let an older getSession
+      // completion roll identity (and its generation) backwards.
+      if (!active || authEventSeen) {
         return;
       }
 
@@ -67,7 +89,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
         console.error('Unable to restore the Supabase session:', error.message);
       }
 
-      setSession(data.session);
+      applySession(data.session);
       setLoading(false);
     });
 
@@ -75,7 +97,8 @@ export function AuthProvider({ children }: PropsWithChildren) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange((_event, nextSession) => {
       if (active) {
-        setSession(nextSession);
+        authEventSeen = true;
+        applySession(nextSession);
         setLoading(false);
       }
     });
@@ -147,7 +170,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
           error,
         );
       }
-      setSession(null);
+      applySession(null);
       return { ok: true, error: null };
     } catch (error: unknown) {
       console.error('Unable to invoke account deletion:', error);
@@ -180,6 +203,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       value={{
         session,
         user,
+        accountGeneration,
         loading,
         signIn,
         signUp,

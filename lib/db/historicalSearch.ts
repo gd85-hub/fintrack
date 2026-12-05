@@ -75,6 +75,8 @@ export type HistoricalSearchRequest = Readonly<{
    * returned.
    */
   expectedUserId?: string;
+  /** Optional transport cancellation; ownership checks remain authoritative. */
+  signal?: AbortSignal;
 }>;
 
 /**
@@ -442,6 +444,24 @@ function validateMoney(
       `Expense ${field} does not fit in a safe integer number of cents.`,
     );
   }
+  // A safe integer can still be the wrong integer when the decimal-to-double
+  // conversion loses a cent before rounding (for example
+  // "70368744177664.01" becomes 7036874417766402 cents). Compare the shared
+  // conversion result with the exact decimal cents before allowing mapExpense
+  // to consume it. For JSON numbers, precision already lost by JSON.parse
+  // cannot be recovered: this check can only validate their parsed decimal
+  // representation (`String(value)`).
+  const negative = text.startsWith('-');
+  const unsigned = negative ? text.slice(1) : text;
+  const [whole = '0', fraction = ''] = unsigned.split('.');
+  const exactCents =
+    (BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))) *
+    (negative ? -1n : 1n);
+  if (BigInt(cents) !== exactCents) {
+    malformed(
+      `Expense ${field} cannot be represented as exact integer cents by the shared conversion policy.`,
+    );
+  }
   if (options.nonNegative === true && cents < 0) {
     // expenses.original_amount carries a `>= 0` check constraint; the
     // converted columns deliberately carry none, so none is invented here.
@@ -588,6 +608,32 @@ function groupOrderHolds(
     return byTime > 0;
   }
   return left.expenseId >= right.expenseId;
+}
+
+/**
+ * Whether `next` is strictly after `previous` in the RPC's descending keyset.
+ * Both cursors are validated and timestamps retain sub-millisecond precision.
+ */
+export function historicalSearchCursorAdvances(
+  previous: HistoricalSearchCursor,
+  next: HistoricalSearchCursor,
+): boolean {
+  const left = validateCursor(previous);
+  const right = validateCursor(next);
+  if (!left || !right) {
+    return false;
+  }
+  if (left.occurredOn !== right.occurredOn) {
+    return left.occurredOn > right.occurredOn;
+  }
+  const byTime = compareTimestamps(
+    left.representativeCreatedAt,
+    right.representativeCreatedAt,
+  );
+  if (byTime !== 0) {
+    return byTime > 0;
+  }
+  return left.representativeExpenseId > right.representativeExpenseId;
 }
 
 function validateGroup(
@@ -926,8 +972,12 @@ async function callRpc(
     p_page_size: number;
     p_cursor: HistoricalSearchCursor | null;
   }>,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  const { data, error } = await supabase.rpc(RPC_NAME, args);
+  const request = supabase.rpc(RPC_NAME, args);
+  const { data, error } = await (signal
+    ? request.abortSignal(signal)
+    : request);
   if (error) {
     throw classifyPostgrestError(error as PostgrestLikeError);
   }
@@ -994,7 +1044,7 @@ export async function searchPurchaseHistory(
       p_query: query,
       p_page_size: pageSize,
       p_cursor: cursor,
-    });
+    }, request.signal);
     await assertSameAccount(userId);
 
     return validateHistoricalSearchPayload(data, pageSize);
@@ -1015,6 +1065,7 @@ export async function searchPurchaseHistory(
  */
 export async function probeHistoricalSearch(
   expectedUserId?: string,
+  signal?: AbortSignal,
 ): Promise<HistoricalSearchAvailability> {
   try {
     const userId = await requireAccount(expectedUserId);
@@ -1022,7 +1073,7 @@ export async function probeHistoricalSearch(
       p_query: '',
       p_page_size: 1,
       p_cursor: null,
-    });
+    }, signal);
     // A capability answer that arrives after an account switch is stale and
     // must not be attributed to the new account.
     await assertSameAccount(userId);
