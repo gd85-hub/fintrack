@@ -1,41 +1,40 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-12-08 · автор витка: Codex · задача: SEARCH-02D.2.1_
+_Обновлено: 2026-12-08 · автор витка: Codex · задача: SEARCH-02D.3_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-SEARCH-02D.2.1 исправляет две найденные независимым ревью гонки принятого lifecycle SEARCH-02D.2. Обе search-миграции остаются **не применены** к развёрнутой базе; Home lifecycle/RPC ещё не использует, действующий месячный SEARCH-01 не изменился. Следом: исторический FX (02D.3), Home scope (02E), живая проверка (02F).
+SEARCH-02D.3 подготовил независимый historical display-FX для загруженных complete-purchase результатов. Home его ещё не вызывает; действующий месячный SEARCH-01 не изменился. Обе search-миграции по-прежнему **не применены** к развёрнутой базе. Следом: Home scope/integration (02E), затем живая проверка (02F).
 
 ## Только что сделано
 
-- Capability и search получили раздельные ownership checks: probe зависит только от account id/generation, active scope и собственного request id. Query/reset/blank refresh больше не осиротят `checking`; stale account/scope/retry/dispose ответы по-прежнему игнорируются.
-- Успешный probe подготавливает актуальный query. Если query менялся во время probe, применяется обычный 300-ms debounce; blank и normalization-empty остаются idle без history request.
-- Pagination `rpc-unavailable`/`foundation-unavailable` теперь переводит capability в unavailable и блокирует обычный continuation retry до явного `retryCapability`; network/timeout сохраняют загруженные страницы и прежний retry по точному cursor.
-- Добавлены deferred/fake-timer регрессии на ввод/очистку/reset/refresh/retry во время probe и на infrastructure/transient pagination failures. Home, AuthContext, data access, FX, RPC и миграции не менялись.
+- `lib/historicalSearchDisplay.ts` принимает validated historical groups, display currency и ownership identity, сохраняет исходные group/expense references и считает заголовок по всем позициям покупки, включая несовпавшие.
+- Денежная политика не менялась: original=display берётся напрямую; EUR — frozen EUR anchor; прочие валюты — тот же исторический EUR-base rate on-or-before через `displayAmountForExpense`. Сначала округляется каждая строка, затем складываются safe integer cents.
+- Состояния `complete`, `awaiting-rates`, `partial`, `unavailable` и `invalid` не маскируют missing нулём и не выдают partial subtotal за полный итог. Honest-null anchor не инициирует бесполезный FX-запрос.
+- Scope-local coverage дедуплицирует даты и при append страницы запрашивает только новые через `ensureAnchorRatesForRange`; ранее рассчитанные суммы сохраняются. Missing и failure повторяются только явным `retry`.
+- FX ownership отделён от lexical lifecycle и привязан к account id/generation, result generation, currency, coverage/request. Stale success/error после query refresh, A→B→A, смены валюты, deactivate или dispose игнорируются.
 
 ## Состояние origin/main
 
-Принятый baseline: `9cacf3b0131a4ba8fa9b8f60a8c19da7e7219b8a` (SEARCH-02D.2, CI 68 suites / 1648 tests). SEARCH-02D.2.1 поставляется одним corrective commit; production access/deploy/migration application не выполнялись.
+Принятый baseline: `64c0ee808d8ba4c903a06a415b08ac58991cd65e` (SEARCH-02D.2.1, CI 68 suites / 1659 tests). SEARCH-02D.3 поставляется одним commit; production access, deploy и migration application не выполнялись.
 
 ## Следующий шаг
 
-**SEARCH-02D.3** — исторический display-FX для накопленных результатов. В SEARCH-02E consumer обязан синхронизировать lifecycle input до рендера snapshot: нельзя показывать результат предыдущего query или account generation. Не включать all-history, пока обе миграции не применены и не проверены владельцем.
+**SEARCH-02E** — подключить retrieval + display lifecycle к Home и добавить scope switch. Consumer обязан синхронизировать оба input до чтения snapshot, не показывать snapshot прошлого query/account generation и не перезапускать lexical retrieval при смене display currency. All-history нельзя включать до применения и проверки обеих search-миграций владельцем.
 
 ## Открытые решения и риски
 
-- Миграции не deployed; lifecycle существует только как библиотечная граница и не делает feature доступной сам по себе.
-- Отдельные keyset-вызовы не являются snapshot. При идентичном overlap сохраняется первая версия; любой конфликт требует явного refresh.
-- Cancellation best-effort: корректность обеспечивают ownership generations, а не реакция fetch на abort.
-- Для JSON numeric точность, потерянную до валидатора при `JSON.parse`, восстановить нельзя; exact-сверка полностью надёжна для строковых `numeric`, которые PostgREST обычно возвращает для этих колонок.
-- Capability/result cache не глобальный и не persistent; будущий Home consumer обязан создать один lifecycle на scope, синхронизировать input до чтения snapshot, подписаться и вызвать `dispose` в cleanup.
-- Category search raw-only до BUG-5. Остаток BUG-15, FX-LATEST-01, REPORTS-02.3 и DUP contributions сохранены.
+- Sparse даты на большом промежутке проходят через существующее полное paginated min/max range-read с bounded lookback; отдельный backend API намеренно не добавлен.
+- `anchorPurchaseDisplayAmount` в общем Home-коде теряет unavailable count из `aggregateDisplayAmounts`; historical consumer обязан использовать новый контракт, пока отдельный общий refactor не согласован.
+- Отдельные keyset-вызовы не являются snapshot; search lifecycle сохраняет принятую conflict/refresh семантику.
+- Cancellation не является гарантией: корректность обеспечивают ownership generations/request id.
+- Category search raw-only до BUG-5. Сохранены residual BUG-15, FX-LATEST-01, REPORTS-02.3 и SEARCH-03–06.
 
 ## Не трогать
 
-- Не интегрировать lifecycle в Home, не добавлять scope UI и исторический FX в этот этап.
-- Не менять frozen normalization/RPC migrations, RLS, lexical oracle и day-qualified purchase identity.
-- Не пересчитывать server cursor из displayed/deduplicated groups и не склеивать конфликтующие покупки.
-- Ошибки не превращать в successful empty; transient capability failure не считать missing infrastructure.
-- Не вводить persistent/global result cache, polling, full-history fallback download, offset pagination или новый state framework.
+- Не интегрировать historical search/FX в Home и не добавлять scope UI до SEARCH-02E.
+- Не менять frozen anchors, monthly/secondary Home FX, migrations/RPC, rate providers или financial rows.
+- Missing rate/anchor не превращать в ноль; partial subtotal не показывать как полный итог.
+- Смена валюты не должна перезапускать lexical retrieval или переиспользовать coverage другой валюты.
 - Не включать `.env`, `supabase/.temp/*`, production credentials и временные artifacts в коммиты.
