@@ -109,7 +109,14 @@ export type HistoricalSearchLifecycle = Readonly<{
   dispose: () => void;
 }>;
 
-type RequestOwnership = Readonly<{
+type CapabilityOwnership = Readonly<{
+  accountId: string;
+  accountGeneration: number;
+  scopeGeneration: number;
+  requestId: number;
+}>;
+
+type SearchRequestOwnership = Readonly<{
   accountId: string;
   accountGeneration: number;
   scopeGeneration: number;
@@ -409,7 +416,10 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
       } else {
         this.retryCapability();
       }
-    } else if (this.state.search.status === 'pagination-failure') {
+    } else if (
+      this.state.search.status === 'pagination-failure' &&
+      this.state.capability.status === 'available'
+    ) {
       this.startPagination(
         this.state.search.result,
         this.state.search.failedCursor,
@@ -534,7 +544,33 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     this.cancelSearch();
   }
 
-  private ownership(requestId: number): RequestOwnership | null {
+  private capabilityOwnership(requestId: number): CapabilityOwnership | null {
+    if (!this.input.accountId) {
+      return null;
+    }
+    return {
+      accountId: this.input.accountId,
+      accountGeneration: this.input.accountGeneration,
+      scopeGeneration: this.scopeGeneration,
+      requestId,
+    };
+  }
+
+  private ownsCapability(
+    token: CapabilityOwnership,
+    requestId: number,
+  ): boolean {
+    return (
+      !this.disposed &&
+      this.input.active &&
+      this.input.accountId === token.accountId &&
+      this.input.accountGeneration === token.accountGeneration &&
+      this.scopeGeneration === token.scopeGeneration &&
+      requestId === token.requestId
+    );
+  }
+
+  private searchOwnership(requestId: number): SearchRequestOwnership | null {
     if (!this.input.accountId) {
       return null;
     }
@@ -548,8 +584,8 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     };
   }
 
-  private owns(
-    token: RequestOwnership,
+  private ownsSearch(
+    token: SearchRequestOwnership,
     requestId: number,
   ): boolean {
     return (
@@ -585,7 +621,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
       return;
     }
 
-    const token = this.ownership(this.searchRequestId);
+    const token = this.searchOwnership(this.searchRequestId);
     if (!token) {
       return;
     }
@@ -593,7 +629,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     this.clearDebounce();
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      if (this.owns(token, this.searchRequestId)) {
+      if (this.ownsSearch(token, this.searchRequestId)) {
         this.startInitialSearch();
       }
     }, this.debounceMs);
@@ -606,22 +642,25 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     }
     this.cancelCapability();
     const requestId = this.capabilityRequestId;
-    const token = this.ownership(requestId);
+    const token = this.capabilityOwnership(requestId);
     if (!token) {
       return;
     }
+    const queryGeneration = this.queryGeneration;
     const controller = new AbortController();
     this.capabilityController = controller;
     this.replaceCapability({ status: 'checking' });
 
     void this.probeRequest(accountId, controller.signal)
       .then((availability) => {
-        if (!this.owns(token, this.capabilityRequestId)) {
+        if (!this.ownsCapability(token, this.capabilityRequestId)) {
           return;
         }
         if (availability.available) {
           this.replaceCapability({ status: 'available' });
-          this.prepareCurrentQuery(searchImmediately);
+          this.prepareCurrentQuery(
+            searchImmediately && this.queryGeneration === queryGeneration,
+          );
           return;
         }
         const error = availabilityFailure(availability);
@@ -636,7 +675,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
         }
       })
       .catch((error: unknown) => {
-        if (!this.owns(token, this.capabilityRequestId)) {
+        if (!this.ownsCapability(token, this.capabilityRequestId)) {
           return;
         }
         const failure = toFailure(error);
@@ -651,7 +690,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
         }
       })
       .finally(() => {
-        if (this.owns(token, this.capabilityRequestId)) {
+        if (this.ownsCapability(token, this.capabilityRequestId)) {
           this.capabilityController = null;
         }
       });
@@ -670,7 +709,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     this.clearDebounce();
     this.cancelSearch();
     const requestId = this.searchRequestId;
-    const token = this.ownership(requestId);
+    const token = this.searchOwnership(requestId);
     if (!token) {
       return;
     }
@@ -687,7 +726,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
       signal: controller.signal,
     })
       .then((page) => {
-        if (!this.owns(token, this.searchRequestId)) {
+        if (!this.ownsSearch(token, this.searchRequestId)) {
           return;
         }
         requireServerPage(page);
@@ -697,7 +736,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
         );
       })
       .catch((error: unknown) => {
-        if (!this.owns(token, this.searchRequestId)) {
+        if (!this.ownsSearch(token, this.searchRequestId)) {
           return;
         }
         const failure = toFailure(error);
@@ -715,7 +754,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
         });
       })
       .finally(() => {
-        if (this.owns(token, this.searchRequestId)) {
+        if (this.ownsSearch(token, this.searchRequestId)) {
           this.searchController = null;
         }
       });
@@ -731,7 +770,7 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
     }
     this.cancelSearch();
     const requestId = this.searchRequestId;
-    const token = this.ownership(requestId);
+    const token = this.searchOwnership(requestId);
     if (!token) {
       return;
     }
@@ -748,26 +787,34 @@ class HistoricalSearchLifecycleController implements HistoricalSearchLifecycle {
       signal: controller.signal,
     })
       .then((page) => {
-        if (!this.owns(token, this.searchRequestId)) {
+        if (!this.ownsSearch(token, this.searchRequestId)) {
           return;
         }
         const merged = mergePage(retained, page, cursor);
         this.replaceSearch(successfulState(query, merged));
       })
       .catch((error: unknown) => {
-        if (!this.owns(token, this.searchRequestId)) {
+        if (!this.ownsSearch(token, this.searchRequestId)) {
           return;
         }
-        this.replaceSearch({
+        const failure = toFailure(error);
+        const capability = isInfrastructureFailure(failure.kind)
+          ? ({
+              status: 'unavailable',
+              reason: failure.kind,
+              message: failure.message,
+            } as const)
+          : this.state.capability;
+        this.replace(capability, {
           status: 'pagination-failure',
           query,
           result: retained,
-          error: toFailure(error),
+          error: failure,
           failedCursor: cursor,
         });
       })
       .finally(() => {
-        if (this.owns(token, this.searchRequestId)) {
+        if (this.ownsSearch(token, this.searchRequestId)) {
           this.searchController = null;
         }
       });

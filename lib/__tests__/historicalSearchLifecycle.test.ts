@@ -314,6 +314,168 @@ describe('debounce and initial ownership', () => {
 });
 
 describe('capability lifecycle', () => {
+  test('a pending probe owns capability across a query change and searches the latest query', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('milk'));
+    lifecycle.setInput(input('bread'));
+    pending.resolve(AVAILABLE);
+    await flush();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(lifecycle.getState()).toMatchObject({
+      capability: { status: 'available' },
+      search: { status: 'debouncing', query: 'bread' },
+    });
+
+    await finishDebounce();
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0]?.[0].query).toBe('bread');
+  });
+
+  test('multiple query changes share one pending probe and debounce only the latest input', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('m'));
+    lifecycle.setInput(input('mi'));
+    lifecycle.setInput(input('milk'));
+    pending.resolve(AVAILABLE);
+    await flush();
+    await finishDebounce();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0]?.[0].query).toBe('milk');
+  });
+
+  test('blank activation can receive a query before the pending probe completes', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input(''));
+    lifecycle.setInput(input('milk'));
+    pending.resolve(AVAILABLE);
+    await flush();
+    await finishDebounce();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(search.mock.calls[0]?.[0].query).toBe('milk');
+  });
+
+  test('clearing the query while a probe is pending leaves available capability idle', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('milk'));
+    lifecycle.setInput(input(''));
+    pending.resolve(AVAILABLE);
+    await flush();
+
+    expect(lifecycle.getState()).toMatchObject({
+      capability: { status: 'available' },
+      search: { status: 'idle', query: '' },
+    });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  test('a normalization-empty latest query remains idle when the probe completes', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('milk'));
+    lifecycle.setInput(input('---'));
+    pending.resolve(AVAILABLE);
+    await flush();
+
+    expect(lifecycle.getState()).toMatchObject({
+      capability: { status: 'available' },
+      search: { status: 'idle', query: '---' },
+    });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  test('a probe failure still applies after a query change', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('milk'));
+    lifecycle.setInput(input('bread'));
+    pending.resolve({
+      available: false,
+      reason: 'network',
+      message: 'offline',
+    });
+    await flush();
+
+    expect(lifecycle.getState()).toMatchObject({
+      capability: { status: 'failure', error: { kind: 'network' } },
+      search: { status: 'waiting-capability', query: 'bread' },
+    });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  test('reset during a pending probe does not orphan capability checking', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input('milk'));
+    lifecycle.reset();
+    pending.resolve(AVAILABLE);
+    await flush();
+    await finishDebounce();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(lifecycle.getState().capability.status).toBe('available');
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+
+  test('blank refresh during a pending probe keeps that probe owned', async () => {
+    const pending = deferred<HistoricalSearchAvailability>();
+    probe.mockImplementationOnce(() => pending.promise);
+
+    lifecycle.setInput(input(''));
+    lifecycle.refresh();
+    pending.resolve(AVAILABLE);
+    await flush();
+
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(lifecycle.getState()).toMatchObject({
+      capability: { status: 'available' },
+      search: { status: 'idle', query: '' },
+    });
+    expect(search).not.toHaveBeenCalled();
+  });
+
+  test('explicit capability retry supersedes an earlier pending probe', async () => {
+    const stale = deferred<HistoricalSearchAvailability>();
+    const current = deferred<HistoricalSearchAvailability>();
+    probe
+      .mockImplementationOnce(() => stale.promise)
+      .mockImplementationOnce(() => current.promise);
+
+    lifecycle.setInput(input('milk'));
+    const staleSignal = probe.mock.calls[0]?.[1];
+    lifecycle.retryCapability();
+    stale.resolve({
+      available: false,
+      reason: 'rpc-unavailable',
+      message: 'stale',
+    });
+    await flush();
+
+    expect(staleSignal?.aborted).toBe(true);
+    expect(lifecycle.getState().capability.status).toBe('checking');
+
+    current.resolve(AVAILABLE);
+    await flush();
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(lifecycle.getState().search.status).toBe('success-empty');
+  });
+
   test('owns a probe across account changes and ignores its stale answer', async () => {
     const first = deferred<HistoricalSearchAvailability>();
     const second = deferred<HistoricalSearchAvailability>();
@@ -436,12 +598,45 @@ describe('pagination, retry and conflicts', () => {
       result: { groups: [GROUP_ONE] },
       failedCursor: cursor(GROUP_ONE),
     });
+    expect(lifecycle.getState().capability.status).toBe('available');
 
     lifecycle.retry();
     await flush();
     expect(search.mock.calls[2]?.[0].cursor).toEqual(cursor(GROUP_ONE));
     expect(lifecycle.getState().search.status).toBe('success');
   });
+
+  test.each(['rpc-unavailable', 'foundation-unavailable'] as const)(
+    'pagination %s marks capability unavailable and requires explicit capability retry',
+    async (kind) => {
+      await loadFirstPage();
+      search.mockRejectedValueOnce(
+        new HistoricalSearchError(kind, `${kind} during pagination`),
+      );
+
+      lifecycle.loadMore();
+      await flush();
+
+      expect(lifecycle.getState()).toMatchObject({
+        capability: { status: 'unavailable', reason: kind },
+        search: {
+          status: 'pagination-failure',
+          result: { groups: [GROUP_ONE] },
+          error: { kind },
+        },
+      });
+
+      lifecycle.retry();
+      await flush();
+      expect(search).toHaveBeenCalledTimes(2);
+
+      lifecycle.retryCapability();
+      await flush();
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(search).toHaveBeenCalledTimes(3);
+      expect(lifecycle.getState().search.status).toBe('success-empty');
+    },
+  );
 
   test('deduplicates an identical group and counts retained data', async () => {
     await loadFirstPage();
