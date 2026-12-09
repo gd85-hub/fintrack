@@ -56,6 +56,19 @@ describe('Home search localization (real i18n)', () => {
       expect(translate('en', 'home.itemCount', { count: 4 })).toBe('4 items');
     });
 
+    test('historical-search scope, loaded count and amount states are localized', () => {
+      expect(translate('en', 'home.searchScopeHistory')).toBe('All history');
+      expect(translate('en', 'home.historyLoadedCount', { count: 1 })).toBe(
+        '1 purchase loaded',
+      );
+      expect(translate('en', 'home.historyLoadedCount', { count: 3 })).toBe(
+        '3 purchases loaded',
+      );
+      expect(translate('en', 'home.historyAmountUnavailable')).toBe(
+        'Unavailable',
+      );
+    });
+
     test('matching-item accessibility label interpolates the name', () => {
       expect(
         translate('en', 'home.openMatchingItemA11y', { name: 'Oat milk' }),
@@ -107,6 +120,22 @@ describe('Home search localization (real i18n)', () => {
       );
       expect(translate('ru', 'home.itemCount', { count: 5 })).toBe(
         '5 позиций',
+      );
+    });
+
+    test('historical-search scope, loaded count and amount states are localized', () => {
+      expect(translate('ru', 'home.searchScopeHistory')).toBe('Вся история');
+      expect(translate('ru', 'home.historyLoadedCount', { count: 1 })).toBe(
+        'Загружена 1 покупка',
+      );
+      expect(translate('ru', 'home.historyLoadedCount', { count: 3 })).toBe(
+        'Загружено 3 покупки',
+      );
+      expect(translate('ru', 'home.historyLoadedCount', { count: 5 })).toBe(
+        'Загружено 5 покупок',
+      );
+      expect(translate('ru', 'home.historyAmountUnavailable')).toBe(
+        'Недоступно',
       );
     });
 

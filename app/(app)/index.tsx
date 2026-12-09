@@ -7,6 +7,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -52,12 +53,16 @@ import {
 } from '../../lib/db';
 import {
   formatDayHeader,
+  formatLongDate,
   formatMonthName,
   formatMonthPrepositional,
   monthBounds,
   todayLocalISO,
 } from '../../lib/dates';
-import { ANCHOR_DISPLAY } from '../../lib/features';
+import {
+  ANCHOR_DISPLAY,
+  HISTORICAL_SEARCH_UI,
+} from '../../lib/features';
 import { ANCHOR_CURRENCY } from '../../lib/fxDisplay';
 import {
   aggregateDisplayAmounts,
@@ -69,6 +74,19 @@ import {
   type ExpenseGroup,
   type PurchaseUnit,
 } from '../../lib/homePurchaseGrouping';
+import type {
+  HistoricalExpenseDisplayAmount,
+  HistoricalPurchaseDisplay,
+  HistoricalPurchaseDisplayAmount,
+} from '../../lib/historicalSearchDisplay';
+import {
+  createHistoricalSearchHomeLifecycle,
+  historicalHomeSnapshotOwnedBy,
+  historicalLoadedResult,
+  type HistoricalSearchHomeInput,
+  type HistoricalSearchHomeState,
+} from '../../lib/historicalSearchHome';
+import type { HistoricalPurchaseGroup } from '../../lib/db/historicalSearch';
 import {
   collapseIdenticalPurchaseItems,
   decideHomeRowPresentation,
@@ -81,6 +99,7 @@ import {
   type PurchaseSearchResults,
 } from '../../lib/purchaseSearch';
 import { theme, type Colors } from '../../lib/theme';
+import type { Translate } from '../../lib/i18n';
 
 export { buildPurchaseUnits } from '../../lib/homePurchaseGrouping';
 export type { PurchaseUnit } from '../../lib/homePurchaseGrouping';
@@ -99,6 +118,8 @@ type PendingPurchaseDelete = {
   unitKey: string;
 };
 
+type SearchScope = 'month' | 'history';
+
 type AnchorRateCache = {
   key: string;
   rates: AnchorRate[];
@@ -115,6 +136,66 @@ const EMPTY_SEARCH_RESULTS: PurchaseSearchResults = {
   matchingExpenseCount: 0,
   purchaseCount: 0,
 };
+
+function historicalPresentationKey(group: HistoricalPurchaseGroup): string {
+  return `${group.occurredOn}::${group.kind}:${group.groupId}`;
+}
+
+function historicalPurchaseAmountCopy(
+  amount: HistoricalPurchaseDisplayAmount,
+  t: Translate,
+): { amount: string; equivalent?: string; loading: boolean } {
+  switch (amount.status) {
+    case 'complete':
+      return {
+        amount: `${formatMoney(amount.amountCents)} ${amount.currency}`,
+        loading: false,
+      };
+    case 'awaiting-rates':
+      return amount.availableExpenses > 0
+        ? {
+            amount: `${formatMoney(amount.knownCents)} ${amount.currency}`,
+            equivalent: t('home.historyAmountAwaiting'),
+            loading: false,
+          }
+        : { amount: '', loading: true };
+    case 'partial':
+      return {
+        amount: `${formatMoney(amount.knownCents)} ${amount.currency}`,
+        equivalent: t('home.historyAmountPartial'),
+        loading: false,
+      };
+    case 'unavailable':
+      return {
+        amount: t('home.historyAmountUnavailable'),
+        loading: false,
+      };
+    case 'invalid':
+      return { amount: t('home.historyAmountInvalid'), loading: false };
+  }
+}
+
+function historicalExpenseAmountCopy(
+  amount: HistoricalExpenseDisplayAmount,
+  t: Translate,
+): { amountCents?: number; amountLabel?: string; loading: boolean } {
+  switch (amount.status) {
+    case 'complete':
+      return { amountCents: amount.cents, loading: false };
+    case 'awaiting-rate':
+      return { loading: true };
+    case 'unavailable':
+      return {
+        amountLabel: t('home.historyAmountUnavailable'),
+        loading: false,
+      };
+    case 'invalid':
+      return {
+        amountLabel: t('home.historyAmountInvalid'),
+        loading: false,
+      };
+  }
+}
 
 // A receipt's expenses can span more than one local date (individual lines are
 // editable), so the same purchase key appears under multiple day groups. Qualify
@@ -273,6 +354,7 @@ type PurchaseRowProps = {
   displayCurrency: string;
   expanded: boolean;
   matchingExpenses?: readonly Expense[];
+  historicalDisplay?: HistoricalPurchaseDisplay;
   onDelete?: () => void;
   onEdit?: () => void;
   onOpenExpense: (expenseId: string) => void;
@@ -289,6 +371,7 @@ function PurchaseRow({
   displayCurrency,
   expanded,
   matchingExpenses,
+  historicalDisplay,
   onDelete,
   onEdit,
   onOpenExpense,
@@ -302,9 +385,14 @@ function PurchaseRow({
   const { t } = useLanguage();
   const colors = useColors();
   const styles = useMemo(() => makeStyles(colors as Colors), [colors]);
-  const displayAmount = ANCHOR_DISPLAY
-    ? anchorPurchaseDisplayAmount(unit.expenses, displayCurrency, rateAt)
-    : purchaseDisplayAmount(unit.expenses, 'RSD');
+  const historicalAmount = historicalDisplay
+    ? historicalPurchaseAmountCopy(historicalDisplay.amount, t)
+    : null;
+  const displayAmount = historicalDisplay
+    ? null
+    : ANCHOR_DISPLAY
+      ? anchorPurchaseDisplayAmount(unit.expenses, displayCurrency, rateAt)
+      : purchaseDisplayAmount(unit.expenses, 'RSD');
   const firstExpense = unit.expenses[0];
   const header = resolveHomeRowHeader(unit.expenses);
   const iconEmoji = unit.expenses
@@ -318,6 +406,11 @@ function PurchaseRow({
     unit.expenses,
     displayCurrency,
   );
+  const rowAmount = historicalAmount
+    ? historicalAmount.amount
+    : displayAmount
+      ? `${formatMoney(displayAmount.amountCents)} ${displayAmount.currency}`
+      : t('home.historyAmountUnavailable');
   const totalCount = unit.expenses.length;
 
   // Matching persisted records, kept separate from the complete purchase. The id
@@ -411,9 +504,17 @@ function PurchaseRow({
 
   const renderSearchItem = (expense: Expense) => {
     const matched = matchingIds.has(expense.id);
-    const itemAmount = ANCHOR_DISPLAY
-      ? anchorPurchaseDisplayAmount([expense], displayCurrency, rateAt)
-      : purchaseDisplayAmount([expense], 'RSD');
+    const historicalExpense = historicalDisplay?.expenses.find(
+      (item) => item.expense === expense,
+    );
+    const historicalItemAmount = historicalExpense
+      ? historicalExpenseAmountCopy(historicalExpense.amount, t)
+      : null;
+    const itemAmount = historicalExpense
+      ? null
+      : ANCHOR_DISPLAY
+        ? anchorPurchaseDisplayAmount([expense], displayCurrency, rateAt)
+        : purchaseDisplayAmount([expense], 'RSD');
     const itemDisplayName =
       expense.description.trim() || expense.categoryName.trim();
 
@@ -433,13 +534,17 @@ function PurchaseRow({
         ]}
       >
         <ExpenseMiniRow
-          amountCents={itemAmount.amountCents}
+          amountCents={
+            historicalItemAmount?.amountCents ?? itemAmount?.amountCents
+          }
+          amountLabel={historicalItemAmount?.amountLabel}
           amountLoading={
-            anchorRatesLoading &&
-            expensesNeedAnchorRate([expense], displayCurrency)
+            historicalItemAmount?.loading ??
+            (anchorRatesLoading &&
+              expensesNeedAnchorRate([expense], displayCurrency))
           }
           categoryLabel={`${expense.categoryEmoji} ${localizeCategoryName(expense.categoryName, t)}`.trim()}
-          currency={itemAmount.currency}
+          currency={itemAmount?.currency ?? displayCurrency}
           date={expense.occurredOn}
           description={itemDisplayName}
           merchantName={null}
@@ -457,9 +562,13 @@ function PurchaseRow({
     <View style={styles.purchaseUnit}>
       <ListRow
         accessibilityExtra={positionLabel}
-        amount={`${formatMoney(displayAmount.amountCents)} ${displayAmount.currency}`}
-        amountLoading={anchorRatesLoading && amountNeedsAnchorRate}
+        amount={rowAmount}
+        amountLoading={
+          historicalAmount?.loading ??
+          (anchorRatesLoading && amountNeedsAnchorRate)
+        }
         category={positionLabel}
+        equivalent={historicalAmount?.equivalent}
         expanded={canToggle ? (searchMode ? expanded : rowExpanded) : undefined}
         iconEmoji={iconEmoji}
         onPress={handleRowPress}
@@ -624,7 +733,13 @@ function monthFromParam(value: string | string[] | undefined) {
   }
 }
 
-function HomeScreenContent({ accountId }: { accountId: string }) {
+function HomeScreenContent({
+  accountGeneration,
+  accountId,
+}: {
+  accountGeneration: number;
+  accountId: string;
+}) {
   const router = useRouter();
   const { t, locale } = useLanguage();
   const { homeCurrency, loading: homeCurrencyLoading } = useHomeCurrency();
@@ -641,6 +756,7 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchScope, setSearchScope] = useState<SearchScope>('month');
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState('');
   const [retryKey, setRetryKey] = useState(0);
@@ -663,6 +779,14 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   const [searchUnitVisibleCounts, setSearchUnitVisibleCounts] = useState<
     Record<string, number>
   >({});
+  const [historicalCollapsedDays, setHistoricalCollapsedDays] = useState<
+    Set<string>
+  >(() => new Set());
+  const [historicalExpandedUnitKeys, setHistoricalExpandedUnitKeys] = useState<
+    Set<string>
+  >(() => new Set());
+  const [historicalUnitVisibleCounts, setHistoricalUnitVisibleCounts] =
+    useState<Record<string, number>>({});
   const [pendingPurchaseDelete, setPendingPurchaseDelete] =
     useState<PendingPurchaseDelete | null>(null);
   const [deletingPurchase, setDeletingPurchase] = useState(false);
@@ -689,6 +813,19 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   // Synchronous guard so rapid repeated confirmation cannot start a second
   // deletion of the same purchase before React re-renders the dialog.
   const deleteInFlightRef = useRef(false);
+  const historicalActiveRef = useRef(false);
+  const refreshHistoricalOnFocusRef = useRef(false);
+  const historicalLifecycleRef =
+    useRef<ReturnType<typeof createHistoricalSearchHomeLifecycle> | null>(null);
+  if (historicalLifecycleRef.current === null) {
+    // Construction is side-effect free: requests begin only when setInput runs
+    // in the layout effect below, never during render.
+    historicalLifecycleRef.current = createHistoricalSearchHomeLifecycle();
+  }
+  const historicalLifecycle = historicalLifecycleRef.current;
+  const [historicalSnapshot, setHistoricalSnapshot] =
+    useState<HistoricalSearchHomeState>(() => historicalLifecycle.getState());
+  const historicalDisposeTicketRef = useRef<object | null>(null);
 
   useEffect(() => {
     // Setup restores the flag so an effect replay can never permanently disable
@@ -700,14 +837,67 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   }, []);
 
   const searchActive = searchQuery.trim().length > 0;
+  const historicalSearchActive =
+    HISTORICAL_SEARCH_UI && searchActive && searchScope === 'history';
+  historicalActiveRef.current = historicalSearchActive;
+  const historicalInput = useMemo<HistoricalSearchHomeInput>(
+    () => ({
+      accountId,
+      accountGeneration,
+      active: historicalSearchActive,
+      query: searchQuery,
+      displayCurrency: homeCurrency,
+    }),
+    [
+      accountGeneration,
+      accountId,
+      historicalSearchActive,
+      homeCurrency,
+      searchQuery,
+    ],
+  );
+  const historicalSnapshotOwned = historicalHomeSnapshotOwnedBy(
+    historicalSnapshot,
+    historicalInput,
+  );
+  const clearSearch = useCallback(() => {
+    setSearchQuery('');
+    setSearchScope('month');
+  }, []);
   const datasetReady = loadedMonth === visibleMonth;
   const searchFieldTrailingAction: SearchFieldTrailingAction =
     searchQuery.length > 0
       ? {
-          onTrailingIconPress: () => setSearchQuery(''),
+          onTrailingIconPress: clearSearch,
           trailingIconAccessibilityLabel: t('home.clearSearchA11y'),
         }
       : {};
+
+  useEffect(
+    () => historicalLifecycle.subscribe(setHistoricalSnapshot),
+    [historicalLifecycle],
+  );
+
+  useLayoutEffect(() => {
+    historicalLifecycle.setInput(historicalInput);
+    setHistoricalSnapshot(historicalLifecycle.getState());
+  }, [historicalInput, historicalLifecycle]);
+
+  useEffect(() => {
+    // React Strict Mode replays effects without discarding refs. Defer disposal
+    // one microtask so the replayed setup can cancel it; a real unmount has no
+    // following setup and therefore disposes both owned controllers.
+    historicalDisposeTicketRef.current = null;
+    return () => {
+      const ticket = {};
+      historicalDisposeTicketRef.current = ticket;
+      queueMicrotask(() => {
+        if (historicalDisposeTicketRef.current === ticket) {
+          historicalLifecycle.dispose();
+        }
+      });
+    };
+  }, [historicalLifecycle]);
 
   useEffect(() => {
     if (requestedMonth) {
@@ -727,6 +917,7 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
 
   useEffect(() => {
     if (!searchActive) {
+      setSearchScope('month');
       setSearchCollapsedDays(new Set());
       setSearchExpandedUnitKeys(new Set());
       setSearchUnitVisibleCounts({});
@@ -742,6 +933,12 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
     setSearchExpandedUnitKeys(new Set());
     setSearchUnitVisibleCounts({});
   }, [searchQuery]);
+
+  useEffect(() => {
+    setHistoricalCollapsedDays(new Set());
+    setHistoricalExpandedUnitKeys(new Set());
+    setHistoricalUnitVisibleCounts({});
+  }, [accountGeneration, searchQuery, searchScope]);
 
   const monthlyExpenses = useMemo(
     () => (loadedMonth === visibleMonth ? expenses : []),
@@ -938,12 +1135,20 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   useFocusEffect(
     useCallback(() => {
       void loadExpenses(visibleMonth);
+      if (
+        refreshHistoricalOnFocusRef.current &&
+        historicalActiveRef.current
+      ) {
+        refreshHistoricalOnFocusRef.current = false;
+        historicalLifecycle.refresh();
+        setHistoricalSnapshot(historicalLifecycle.getState());
+      }
       return () => {
         // Leaving the screen (blur) or unmounting supersedes the in-flight focus
         // load so a late response cannot apply after the user has moved on.
         expenseRequestRef.current += 1;
       };
-    }, [loadExpenses, retryKey, visibleMonth]),
+    }, [historicalLifecycle, loadExpenses, retryKey, visibleMonth]),
   );
 
   const purchaseSearchIndex = useMemo(
@@ -954,10 +1159,15 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   // result assembly entirely rather than assembling every purchase unused.
   const purchaseSearchResults = useMemo(
     () =>
-      searchActive
+      searchActive && !historicalSearchActive
         ? searchPurchaseIndex(purchaseSearchIndex, searchQuery)
         : EMPTY_SEARCH_RESULTS,
-    [purchaseSearchIndex, searchActive, searchQuery],
+    [
+      historicalSearchActive,
+      purchaseSearchIndex,
+      searchActive,
+      searchQuery,
+    ],
   );
   // Matching persisted records per purchase, kept separate from the complete
   // purchase so rows can show matches by default without narrowing unit.expenses
@@ -976,6 +1186,30 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
     }
     return matches;
   }, [purchaseSearchResults.days]);
+  const historicalRetrieval = historicalSnapshotOwned
+    ? historicalSnapshot.retrieval
+    : null;
+  const historicalLoaded = historicalRetrieval
+    ? historicalLoadedResult(historicalRetrieval.search)
+    : null;
+  const historicalDisplayResult =
+    historicalSnapshotOwned && historicalSnapshot.display.status !== 'inactive'
+      ? historicalSnapshot.display.result
+      : null;
+  const historicalMatchesByKey = useMemo(() => {
+    const matches = new Map<string, readonly Expense[]>();
+    for (const group of historicalLoaded?.groups ?? []) {
+      matches.set(historicalPresentationKey(group), group.matchingExpenses);
+    }
+    return matches;
+  }, [historicalLoaded?.groups]);
+  const historicalDisplayByKey = useMemo(() => {
+    const displays = new Map<string, HistoricalPurchaseDisplay>();
+    for (const item of historicalDisplayResult?.groups ?? []) {
+      displays.set(historicalPresentationKey(item.group), item);
+    }
+    return displays;
+  }, [historicalDisplayResult?.groups]);
 
   const groups = useMemo(
     () => groupExpensesByDate(visibleExpenses),
@@ -1050,7 +1284,33 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
       }),
     [purchaseSearchResults.days, searchCollapsedDays],
   );
-  const sections = searchActive ? searchSections : ordinarySections;
+  const historicalSections = useMemo<HomeDaySection[]>(() => {
+    const sections: HomeDaySection[] = [];
+    const byDate = new Map<string, HomeDaySection>();
+    for (const group of historicalLoaded?.groups ?? []) {
+      let section = byDate.get(group.occurredOn);
+      if (!section) {
+        section = {
+          data: [],
+          date: group.occurredOn,
+          dayTotal: 0,
+          units: [],
+        };
+        byDate.set(group.occurredOn, section);
+        sections.push(section);
+      }
+      section.units.push(group.purchase);
+    }
+    return sections.map((section) => ({
+      ...section,
+      data: historicalCollapsedDays.has(section.date) ? [] : section.units,
+    }));
+  }, [historicalCollapsedDays, historicalLoaded?.groups]);
+  const sections = historicalSearchActive
+    ? historicalSections
+    : searchActive
+      ? searchSections
+      : ordinarySections;
   const monthTotals = useMemo(
     () => ({
       rsd: monthlyExpenses.reduce(
@@ -1098,6 +1358,134 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
       secondaryRateCache.key !== secondaryRateKey);
   const monthName = formatMonthName(visibleMonth, locale);
   const monthPrepositional = formatMonthPrepositional(visibleMonth, locale);
+
+  const historicalStatusElement = useMemo(() => {
+    if (!historicalSearchActive) {
+      return null;
+    }
+    if (!historicalSnapshotOwned || historicalRetrieval === null) {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyChecking')}</Text>
+        </View>
+      );
+    }
+
+    const { capability, search } = historicalRetrieval;
+    if (capability.status === 'checking' || capability.status === 'unknown') {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyChecking')}</Text>
+        </View>
+      );
+    }
+    if (capability.status === 'unavailable') {
+      return (
+        <StatusBanner
+          action={{
+            label: t('home.searchScopeMonth'),
+            onPress: () => setSearchScope('month'),
+          }}
+          message={t('home.historyUnavailable')}
+          tone="warning"
+        />
+      );
+    }
+    if (capability.status === 'failure') {
+      return (
+        <StatusBanner
+          action={{
+            label: t('home.retry'),
+            onPress: historicalLifecycle.retryCapability,
+          }}
+          message={t('home.historyCapabilityFailed')}
+          tone="error"
+        />
+      );
+    }
+    if (search.status === 'waiting-capability') {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyChecking')}</Text>
+        </View>
+      );
+    }
+    if (search.status === 'debouncing') {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyWaiting')}</Text>
+        </View>
+      );
+    }
+    if (search.status === 'initial-loading') {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyLoading')}</Text>
+          <ActivityIndicator color={colors.icon.secondary} size="small" />
+        </View>
+      );
+    }
+    if (search.status === 'initial-failure') {
+      const message =
+        search.error.kind === 'response-too-large'
+          ? t('home.historyTooLarge')
+          : search.error.kind === 'invalid-argument'
+            ? t('home.historyInvalidQuery')
+            : t('home.historySearchFailed');
+      return (
+        <StatusBanner
+          action={{
+            label: t('home.retry'),
+            onPress: historicalLifecycle.retrySearch,
+          }}
+          message={message}
+          tone="error"
+        />
+      );
+    }
+    if (historicalSnapshot.display.status === 'failure') {
+      return (
+        <StatusBanner
+          action={{
+            label: t('home.retry'),
+            onPress: historicalLifecycle.retryDisplay,
+          }}
+          message={t('home.historyFxFailed')}
+          tone="error"
+        />
+      );
+    }
+    if (historicalSnapshot.display.status === 'missing-rates') {
+      return (
+        <StatusBanner
+          action={{
+            label: t('home.retry'),
+            onPress: historicalLifecycle.retryDisplay,
+          }}
+          message={t('home.historyFxMissing')}
+          tone="warning"
+        />
+      );
+    }
+    if (historicalSnapshot.display.status === 'loading') {
+      return (
+        <View style={styles.searchStatus}>
+          <Text style={styles.searchHint}>{t('home.historyFxLoading')}</Text>
+        </View>
+      );
+    }
+    return null;
+  }, [
+    colors.icon.secondary,
+    historicalLifecycle,
+    historicalRetrieval,
+    historicalSearchActive,
+    historicalSnapshot.display,
+    historicalSnapshotOwned,
+    styles.searchHint,
+    styles.searchStatus,
+    t,
+  ]);
 
   const listHeaderElement = useMemo(
     () => (
@@ -1189,7 +1577,58 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
             value={searchQuery}
             {...searchFieldTrailingAction}
           />
-          {searchActive && datasetReady && !loading && !errorMessage ? (
+          {searchActive && HISTORICAL_SEARCH_UI ? (
+            <View
+              accessibilityLabel={t('home.searchScopeA11y')}
+              accessibilityRole="radiogroup"
+              style={styles.searchScope}
+            >
+              {(['month', 'history'] as const).map((scope) => {
+                const selected = searchScope === scope;
+                return (
+                  <Pressable
+                    accessibilityLabel={t(
+                      scope === 'month'
+                        ? 'home.searchScopeMonth'
+                        : 'home.searchScopeHistory',
+                    )}
+                    accessibilityRole="radio"
+                    accessibilityState={{ checked: selected }}
+                    key={scope}
+                    onPress={() => setSearchScope(scope)}
+                    style={({ pressed }) => [
+                      styles.searchScopeOption,
+                      selected && styles.searchScopeOptionSelected,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.searchScopeLabel,
+                        selected && styles.searchScopeLabelSelected,
+                      ]}
+                    >
+                      {t(
+                        scope === 'month'
+                          ? 'home.searchScopeMonth'
+                          : 'home.searchScopeHistory',
+                      )}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+          {historicalSearchActive && historicalLoaded ? (
+            <View style={styles.searchStatus}>
+              <Text style={styles.searchResultCount}>
+                {t('home.historyLoadedCount', {
+                  count: historicalLoaded.purchaseCount,
+                })}
+              </Text>
+              <Text style={styles.searchHint}>{t('home.historyScopeHint')}</Text>
+            </View>
+          ) : searchActive && datasetReady && !loading && !errorMessage ? (
             <View style={styles.searchStatus}>
               <Text style={styles.searchResultCount}>
                 {t('home.searchResultCount', {
@@ -1203,6 +1642,7 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
               ) : null}
             </View>
           ) : null}
+          {historicalStatusElement}
         </View>
 
         {needsAttentionExpenses.length > 0 ? (
@@ -1246,7 +1686,7 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
           </View>
         ) : null}
 
-        {loading ? <LoadingScreen compact /> : null}
+        {loading && !historicalSearchActive ? <LoadingScreen compact /> : null}
       </View>
     ),
     [
@@ -1264,7 +1704,11 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
       purchaseSearchResults.purchaseCount,
       purchaseErrorMessage,
       searchActive,
+      searchScope,
       searchQuery,
+      historicalLoaded,
+      historicalSearchActive,
+      historicalStatusElement,
       secondaryCurrency,
       secondaryMonthTotal,
       secondaryRatesPending,
@@ -1278,6 +1722,33 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
 
   const listEmptyElement = useMemo(
     () => {
+      if (historicalSearchActive) {
+        if (!historicalSnapshotOwned || historicalRetrieval === null) {
+          return null;
+        }
+        const search = historicalRetrieval.search;
+        if (
+          search.status === 'success-empty' ||
+          search.status === 'idle'
+        ) {
+          return (
+            <View style={styles.emptyState}>
+              <Text style={styles.emptyTitle}>
+                {t('home.searchEmptyTitle')}
+              </Text>
+              <Text style={styles.emptyHint}>
+                {t('home.historyEmptySubtitle')}
+              </Text>
+              <Button
+                label={t('home.clearSearch')}
+                onPress={clearSearch}
+                variant="surface"
+              />
+            </View>
+          );
+        }
+        return null;
+      }
       if (loading || errorMessage || !datasetReady) {
         return null;
       }
@@ -1302,7 +1773,7 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
             </Text>
             <Button
               label={t('home.clearSearch')}
-              onPress={() => setSearchQuery('')}
+              onPress={clearSearch}
               variant="surface"
             />
           </View>
@@ -1318,7 +1789,11 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
     },
     [
       datasetReady,
+      clearSearch,
       errorMessage,
+      historicalRetrieval,
+      historicalSearchActive,
+      historicalSnapshotOwned,
       loading,
       monthlyExpenses.length,
       purchaseSearchResults.purchaseCount,
@@ -1330,12 +1805,30 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   );
 
   const listSections = useMemo(
-    () => (loading || errorMessage || !datasetReady ? [] : sections),
-    [datasetReady, errorMessage, loading, sections],
+    () =>
+      historicalSearchActive
+        ? historicalSnapshotOwned
+          ? sections
+          : []
+        : loading || errorMessage || !datasetReady
+          ? []
+          : sections,
+    [
+      datasetReady,
+      errorMessage,
+      historicalSearchActive,
+      historicalSnapshotOwned,
+      loading,
+      sections,
+    ],
   );
 
   function toggleDay(date: string) {
-    const setDays = searchActive ? setSearchCollapsedDays : setCollapsedDays;
+    const setDays = historicalSearchActive
+      ? setHistoricalCollapsedDays
+      : searchActive
+        ? setSearchCollapsedDays
+        : setCollapsedDays;
     setDays((current) => {
       const next = new Set(current);
       if (next.has(date)) {
@@ -1348,15 +1841,21 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   }
 
   function toggleUnit(unitKey: string) {
-    const currentExpandedKeys = searchActive
-      ? searchExpandedUnitKeys
-      : expandedUnitKeys;
-    const setExpandedKeys = searchActive
-      ? setSearchExpandedUnitKeys
-      : setExpandedUnitKeys;
-    const setVisibleCounts = searchActive
-      ? setSearchUnitVisibleCounts
-      : setUnitVisibleCounts;
+    const currentExpandedKeys = historicalSearchActive
+      ? historicalExpandedUnitKeys
+      : searchActive
+        ? searchExpandedUnitKeys
+        : expandedUnitKeys;
+    const setExpandedKeys = historicalSearchActive
+      ? setHistoricalExpandedUnitKeys
+      : searchActive
+        ? setSearchExpandedUnitKeys
+        : setExpandedUnitKeys;
+    const setVisibleCounts = historicalSearchActive
+      ? setHistoricalUnitVisibleCounts
+      : searchActive
+        ? setSearchUnitVisibleCounts
+        : setUnitVisibleCounts;
     const willExpand = !currentExpandedKeys.has(unitKey);
 
     setExpandedKeys((current) => {
@@ -1380,14 +1879,63 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
   }
 
   function showMoreUnit(unitKey: string) {
-    const setVisibleCounts = searchActive
-      ? setSearchUnitVisibleCounts
-      : setUnitVisibleCounts;
+    const setVisibleCounts = historicalSearchActive
+      ? setHistoricalUnitVisibleCounts
+      : searchActive
+        ? setSearchUnitVisibleCounts
+        : setUnitVisibleCounts;
     setVisibleCounts((current) => ({
       ...current,
       [unitKey]: (current[unitKey] ?? expensePageSize) + expensePageSize,
     }));
   }
+
+  const historicalFooterElement = useMemo(() => {
+    if (
+      !historicalSearchActive ||
+      !historicalSnapshotOwned ||
+      historicalRetrieval === null
+    ) {
+      return null;
+    }
+    const { search } = historicalRetrieval;
+    if (search.status === 'pagination-failure') {
+      return (
+        <View style={styles.historicalFooter}>
+          <StatusBanner
+            action={{
+              label: t('home.retry'),
+              onPress: historicalLifecycle.retrySearch,
+            }}
+            message={t('home.historyPaginationFailed')}
+            tone="error"
+          />
+        </View>
+      );
+    }
+    const loaded = historicalLoadedResult(search);
+    if (!loaded || (!loaded.hasMore && search.status !== 'loading-more')) {
+      return null;
+    }
+    return (
+      <View style={styles.historicalFooter}>
+        <Button
+          fullWidth
+          label={t('home.historyLoadMore')}
+          loading={search.status === 'loading-more'}
+          onPress={historicalLifecycle.loadMore}
+          variant="surface"
+        />
+      </View>
+    );
+  }, [
+    historicalLifecycle,
+    historicalRetrieval,
+    historicalSearchActive,
+    historicalSnapshotOwned,
+    styles.historicalFooter,
+    t,
+  ]);
 
   function requestPurchaseDelete(unit: PurchaseUnit, stateKey: string) {
     setPendingPurchaseDelete({
@@ -1479,6 +2027,10 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
               ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
               : undefined,
           });
+          if (historicalSearchActive && mountedRef.current) {
+            historicalLifecycle.refresh();
+            setHistoricalSnapshot(historicalLifecycle.getState());
+          }
         }
       } else if (mountedRef.current) {
         // Nothing was mutated: surface the honest safety message and leave the
@@ -1503,12 +2055,22 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
             next.delete(unitKey);
             return next;
           });
+          setHistoricalExpandedUnitKeys((current) => {
+            const next = new Set(current);
+            next.delete(unitKey);
+            return next;
+          });
           setUnitVisibleCounts((current) => {
             const next = { ...current };
             delete next[unitKey];
             return next;
           });
           setSearchUnitVisibleCounts((current) => {
+            const next = { ...current };
+            delete next[unitKey];
+            return next;
+          });
+          setHistoricalUnitVisibleCounts((current) => {
             const next = { ...current };
             delete next[unitKey];
             return next;
@@ -1526,17 +2088,24 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
         ItemSeparatorComponent={DayCardSeparator}
         keyExtractor={(section) => section.date}
         ListEmptyComponent={listEmptyElement}
+        ListFooterComponent={historicalFooterElement}
         ListHeaderComponent={listHeaderElement}
         renderItem={({ item: section }) => {
-          const collapsed = searchActive
-            ? searchCollapsedDays.has(section.date)
-            : collapsedDays.has(section.date);
-          const renderedExpandedUnitKeys = searchActive
-            ? searchExpandedUnitKeys
-            : expandedUnitKeys;
-          const renderedUnitVisibleCounts = searchActive
-            ? searchUnitVisibleCounts
-            : unitVisibleCounts;
+          const collapsed = historicalSearchActive
+            ? historicalCollapsedDays.has(section.date)
+            : searchActive
+              ? searchCollapsedDays.has(section.date)
+              : collapsedDays.has(section.date);
+          const renderedExpandedUnitKeys = historicalSearchActive
+            ? historicalExpandedUnitKeys
+            : searchActive
+              ? searchExpandedUnitKeys
+              : expandedUnitKeys;
+          const renderedUnitVisibleCounts = historicalSearchActive
+            ? historicalUnitVisibleCounts
+            : searchActive
+              ? searchUnitVisibleCounts
+              : unitVisibleCounts;
 
           return (
             <View style={styles.dayCard}>
@@ -1550,7 +2119,9 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
                 ]}
               >
                 <Text numberOfLines={1} style={styles.dayTitle}>
-                  {formatDayHeader(section.date, locale)}
+                  {historicalSearchActive
+                    ? formatLongDate(section.date, locale)
+                    : formatDayHeader(section.date, locale)}
                 </Text>
                 {searchActive ? null : anchorRatesLoading &&
                 expensesNeedAnchorRate(
@@ -1592,11 +2163,20 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
                     return (
                       <View key={unit.key}>
                         <PurchaseRow
-                          anchorRatesLoading={anchorRatesLoading}
+                          anchorRatesLoading={
+                            historicalSearchActive ? false : anchorRatesLoading
+                          }
                           displayCurrency={homeCurrency}
                           expanded={renderedExpandedUnitKeys.has(stateKey)}
+                          historicalDisplay={
+                            historicalSearchActive
+                              ? historicalDisplayByKey.get(stateKey)
+                              : undefined
+                          }
                           matchingExpenses={
-                            searchActive
+                            historicalSearchActive
+                              ? historicalMatchesByKey.get(stateKey) ?? []
+                              : searchActive
                               ? searchMatchesByKey.get(stateKey) ?? []
                               : undefined
                           }
@@ -1605,17 +2185,27 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
                           onEdit={
                             receiptId !== null
                               ? () =>
-                                  router.push(
-                                    `/(app)/receipt/review?receiptId=${encodeURIComponent(receiptId)}`,
-                                  )
+                                  {
+                                    refreshHistoricalOnFocusRef.current =
+                                      historicalSearchActive;
+                                    router.push(
+                                      `/(app)/receipt/review?receiptId=${encodeURIComponent(receiptId)}`,
+                                    );
+                                  }
                               : () =>
-                                  router.push(
-                                    `/(app)/expense/${expense.id}`,
-                                  )
+                                  {
+                                    refreshHistoricalOnFocusRef.current =
+                                      historicalSearchActive;
+                                    router.push(
+                                      `/(app)/expense/${expense.id}`,
+                                    );
+                                  }
                           }
-                          onOpenExpense={(expenseId) =>
-                            router.push(`/(app)/expense/${expenseId}`)
-                          }
+                          onOpenExpense={(expenseId) => {
+                            refreshHistoricalOnFocusRef.current =
+                              historicalSearchActive;
+                            router.push(`/(app)/expense/${expenseId}`);
+                          }}
                           onShowMore={() => showMoreUnit(stateKey)}
                           onToggle={() => toggleUnit(stateKey)}
                           rateAt={rateAt}
@@ -1668,13 +2258,19 @@ function HomeScreenContent({ accountId }: { accountId: string }) {
 }
 
 export default function HomeScreen() {
-  const { user } = useAuth();
+  const { accountGeneration, user } = useAuth();
 
   if (!user) {
     return <LoadingScreen />;
   }
 
-  return <HomeScreenContent accountId={user.id} key={user.id} />;
+  return (
+    <HomeScreenContent
+      accountGeneration={accountGeneration}
+      accountId={user.id}
+      key={`${user.id}:${accountGeneration}`}
+    />
+  );
 }
 
 const makeStyles = (c: Colors) => StyleSheet.create({
@@ -1787,6 +2383,9 @@ const makeStyles = (c: Colors) => StyleSheet.create({
     ...theme.type.captionDefault,
     color: c.text.secondary,
   },
+  historicalFooter: {
+    paddingTop: theme.scale.space[4],
+  },
   heroCard: {
     backgroundColor: c.surface.raised,
     borderColor: c.border.subtle,
@@ -1877,6 +2476,30 @@ const makeStyles = (c: Colors) => StyleSheet.create({
   searchResultCount: {
     ...theme.type.captionDefault,
     color: c.text.primary,
+  },
+  searchScope: {
+    alignSelf: 'flex-start',
+    backgroundColor: c.surface.muted,
+    borderRadius: theme.scale.radius.pill,
+    flexDirection: 'row',
+    padding: theme.scale.stroke.hairline,
+  },
+  searchScopeLabel: {
+    ...theme.type.labelDefault,
+    color: c.text.secondary,
+  },
+  searchScopeLabelSelected: {
+    color: c.text.primary,
+  },
+  searchScopeOption: {
+    alignItems: 'center',
+    borderRadius: theme.scale.radius.pill,
+    justifyContent: 'center',
+    minHeight: theme.scale.size.touchTarget,
+    paddingHorizontal: theme.scale.space[4],
+  },
+  searchScopeOptionSelected: {
+    backgroundColor: c.surface.raised,
   },
   searchStatus: {
     gap: theme.scale.space[1],

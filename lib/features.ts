@@ -9,6 +9,12 @@
 // recovery link. The reset code stays in place and dormant.
 export const PASSWORD_RESET_UI = false;
 
+// All-history Home search. Enable only after both committed search migrations
+// are applied and verified in the target Supabase project. The enabled client
+// still probes the real RPC/foundation before issuing a search; false keeps the
+// deployed beta on the existing month-local search with no backend probe.
+export const HISTORICAL_SEARCH_UI = false;
+
 // ANCHOR_DISPLAY: display amounts computed from the frozen EUR anchor
 // (amount_eur) + historical EUR-base rates, instead of the stored
 // amount_rsd/usd/eur triple. Enabled 2026-11-13 after FX-16a/16b wiring;

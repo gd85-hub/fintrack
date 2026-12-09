@@ -157,6 +157,39 @@ export const ru = {
       few: 'Найдено {{count}} покупки',
       many: 'Найдено {{count}} покупок',
     },
+    searchScopeA11y: 'Период поиска',
+    searchScopeMonth: 'За месяц',
+    searchScopeHistory: 'Вся история',
+    historyScopeHint: 'По всем месяцам и годам',
+    historyLoadedCount: {
+      one: 'Загружена {{count}} покупка',
+      few: 'Загружено {{count}} покупки',
+      many: 'Загружено {{count}} покупок',
+    },
+    historyChecking: 'Проверяем доступность поиска по всей истории…',
+    historyWaiting: 'Ждём перед поиском…',
+    historyLoading: 'Ищем по всей истории…',
+    historyUnavailable:
+      'Поиск по всей истории пока недоступен. Поиск за месяц продолжает работать.',
+    historyCapabilityFailed:
+      'Не удалось проверить поиск по истории. Проверьте соединение и повторите.',
+    historySearchFailed: 'Не удалось выполнить поиск по истории. Повторите.',
+    historyPaginationFailed:
+      'Не удалось загрузить ещё покупки. Уже загруженные результаты сохранены.',
+    historyInvalidQuery: 'Этот поисковый запрос нельзя использовать.',
+    historyTooLarge:
+      'По запросу найдено слишком много данных. Уточните запрос.',
+    historyEmptySubtitle: 'Попробуйте другое ключевое слово по всей истории.',
+    historyLoadMore: 'Загрузить ещё',
+    historyFxLoading: 'Загружаем исторические курсы…',
+    historyFxFailed:
+      'Не удалось загрузить исторические курсы. Известные суммы остаются видны.',
+    historyFxMissing:
+      'Некоторые исторические курсы недоступны. Частичные суммы отмечены.',
+    historyAmountAwaiting: 'Ожидаем курс',
+    historyAmountPartial: 'Частичная сумма',
+    historyAmountUnavailable: 'Недоступно',
+    historyAmountInvalid: 'Некорректная сумма',
     receiptItems: 'Позиции чека',
     editPurchase: 'Редактировать покупку',
     editPurchaseA11y: 'Редактировать всю покупку',

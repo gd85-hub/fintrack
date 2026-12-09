@@ -156,6 +156,38 @@ export const en = {
       one: '{{count}} purchase found',
       other: '{{count}} purchases found',
     },
+    searchScopeA11y: 'Search period',
+    searchScopeMonth: 'This month',
+    searchScopeHistory: 'All history',
+    historyScopeHint: 'Across all months and years',
+    historyLoadedCount: {
+      one: '{{count}} purchase loaded',
+      other: '{{count}} purchases loaded',
+    },
+    historyChecking: 'Checking whether all-history search is available…',
+    historyWaiting: 'Waiting to search…',
+    historyLoading: 'Searching all history…',
+    historyUnavailable:
+      'All-history search is not available yet. This-month search still works.',
+    historyCapabilityFailed:
+      "Couldn't check all-history search. Check your connection and try again.",
+    historySearchFailed: "Couldn't search all history. Try again.",
+    historyPaginationFailed:
+      "Couldn't load more purchases. Previously loaded results are still shown.",
+    historyInvalidQuery: 'This search query cannot be used.',
+    historyTooLarge:
+      'This search returned too much data. Try a more specific query.',
+    historyEmptySubtitle: 'Try a different keyword across your history.',
+    historyLoadMore: 'Load more',
+    historyFxLoading: 'Loading historical exchange rates…',
+    historyFxFailed:
+      "Couldn't load historical exchange rates. Known amounts remain visible.",
+    historyFxMissing:
+      'Some historical exchange rates are unavailable. Partial amounts are marked.',
+    historyAmountAwaiting: 'Waiting for rate',
+    historyAmountPartial: 'Partial amount',
+    historyAmountUnavailable: 'Unavailable',
+    historyAmountInvalid: 'Invalid amount',
     receiptItems: 'Receipt items',
     editPurchase: 'Edit purchase',
     editPurchaseA11y: 'Edit entire purchase',

@@ -8,7 +8,8 @@ import { formatMoney } from '../lib/money';
 import { theme, type Colors } from '../lib/theme';
 
 type ExpenseMiniRowProps = {
-  amountCents: number;
+  amountCents?: number;
+  amountLabel?: string;
   amountLoading?: boolean;
   categoryLabel?: string;
   currency: string;
@@ -20,6 +21,7 @@ type ExpenseMiniRowProps = {
 
 export function ExpenseMiniRow({
   amountCents,
+  amountLabel,
   amountLoading = false,
   categoryLabel,
   currency,
@@ -61,7 +63,10 @@ export function ExpenseMiniRow({
         <ActivityIndicator color={colors.icon.secondary} size="small" />
       ) : (
         <Text style={styles.amount}>
-          {formatMoney(amountCents)} {currency}
+          {amountLabel ??
+            (amountCents === undefined
+              ? ''
+              : `${formatMoney(amountCents)} ${currency}`)}
         </Text>
       )}
     </View>

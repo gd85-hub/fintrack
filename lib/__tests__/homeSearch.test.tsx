@@ -176,7 +176,7 @@ jest.mock('../../contexts/ThemeContext', () => ({
 }));
 
 jest.mock('../../contexts/AuthContext', () => ({
-  useAuth: () => ({ user: mockAuth.user }),
+  useAuth: () => ({ accountGeneration: 0, user: mockAuth.user }),
 }));
 
 jest.mock('../../contexts/HomeCurrencyContext', () => ({
@@ -223,6 +223,15 @@ jest.mock('../db', () => ({
       () => {},
     );
     return result;
+  },
+}));
+
+jest.mock('../supabase', () => ({
+  supabase: {
+    auth: { getUser: jest.fn() },
+    from: jest.fn(),
+    functions: { invoke: jest.fn() },
+    rpc: jest.fn(),
   },
 }));
 
@@ -438,6 +447,20 @@ describe('Home local expense search', () => {
     expect(field.props.accessibilityLabel).toBe('home.searchA11y');
     expect(field.props.trailingIcon).toBeUndefined();
 
+    await unmount(renderer);
+  });
+
+  test('keeps the all-history scope hidden while its deployment gate is disabled', async () => {
+    const renderer = await renderHome([expense('monthly')]);
+
+    typeQuery(renderer, 'monthly');
+
+    expect(
+      renderer.root.findAll(
+        (node) => node.props.accessibilityRole === 'radio',
+      ),
+    ).toHaveLength(0);
+    expect(rowPlaces(renderer)).toEqual(['monthly']);
     await unmount(renderer);
   });
 
