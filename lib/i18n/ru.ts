@@ -176,6 +176,9 @@ export const ru = {
     historySearchFailed: 'Не удалось выполнить поиск по истории. Повторите.',
     historyPaginationFailed:
       'Не удалось загрузить ещё покупки. Уже загруженные результаты сохранены.',
+    historyPaginationRefreshRequired:
+      'Результаты изменились во время загрузки. Обновите поиск.',
+    historyRefreshResults: 'Обновить результаты',
     historyInvalidQuery: 'Этот поисковый запрос нельзя использовать.',
     historyTooLarge:
       'По запросу найдено слишком много данных. Уточните запрос.',

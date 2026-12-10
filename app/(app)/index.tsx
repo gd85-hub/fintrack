@@ -78,6 +78,7 @@ import type {
   HistoricalExpenseDisplayAmount,
   HistoricalPurchaseDisplay,
   HistoricalPurchaseDisplayAmount,
+  HistoricalSearchDisplayState,
 } from '../../lib/historicalSearchDisplay';
 import {
   createHistoricalSearchHomeLifecycle,
@@ -142,9 +143,15 @@ function historicalPresentationKey(group: HistoricalPurchaseGroup): string {
 }
 
 function historicalPurchaseAmountCopy(
-  amount: HistoricalPurchaseDisplayAmount,
+  amount: HistoricalPurchaseDisplayAmount | null,
+  displayStatus: HistoricalSearchDisplayState['status'],
   t: Translate,
 ): { amount: string; equivalent?: string; loading: boolean } {
+  if (amount === null) {
+    return displayStatus === 'loading'
+      ? { amount: '', loading: true }
+      : { amount: t('home.historyAmountUnavailable'), loading: false };
+  }
   switch (amount.status) {
     case 'complete':
       return {
@@ -152,6 +159,18 @@ function historicalPurchaseAmountCopy(
         loading: false,
       };
     case 'awaiting-rates':
+      if (displayStatus !== 'loading') {
+        return amount.availableExpenses > 0
+          ? {
+              amount: `${formatMoney(amount.knownCents)} ${amount.currency}`,
+              equivalent: t('home.historyAmountPartial'),
+              loading: false,
+            }
+          : {
+              amount: t('home.historyAmountUnavailable'),
+              loading: false,
+            };
+      }
       return amount.availableExpenses > 0
         ? {
             amount: `${formatMoney(amount.knownCents)} ${amount.currency}`,
@@ -176,14 +195,28 @@ function historicalPurchaseAmountCopy(
 }
 
 function historicalExpenseAmountCopy(
-  amount: HistoricalExpenseDisplayAmount,
+  amount: HistoricalExpenseDisplayAmount | null,
+  displayStatus: HistoricalSearchDisplayState['status'],
   t: Translate,
 ): { amountCents?: number; amountLabel?: string; loading: boolean } {
+  if (amount === null) {
+    return displayStatus === 'loading'
+      ? { loading: true }
+      : {
+          amountLabel: t('home.historyAmountUnavailable'),
+          loading: false,
+        };
+  }
   switch (amount.status) {
     case 'complete':
       return { amountCents: amount.cents, loading: false };
     case 'awaiting-rate':
-      return { loading: true };
+      return displayStatus === 'loading'
+        ? { loading: true }
+        : {
+            amountLabel: t('home.historyAmountUnavailable'),
+            loading: false,
+          };
     case 'unavailable':
       return {
         amountLabel: t('home.historyAmountUnavailable'),
@@ -355,6 +388,8 @@ type PurchaseRowProps = {
   expanded: boolean;
   matchingExpenses?: readonly Expense[];
   historicalDisplay?: HistoricalPurchaseDisplay;
+  historicalDisplayStatus?: HistoricalSearchDisplayState['status'];
+  historicalMode?: boolean;
   onDelete?: () => void;
   onEdit?: () => void;
   onOpenExpense: (expenseId: string) => void;
@@ -366,12 +401,14 @@ type PurchaseRowProps = {
   visibleCount: number;
 };
 
-function PurchaseRow({
+export function PurchaseRow({
   anchorRatesLoading,
   displayCurrency,
   expanded,
   matchingExpenses,
   historicalDisplay,
+  historicalDisplayStatus = 'inactive',
+  historicalMode = false,
   onDelete,
   onEdit,
   onOpenExpense,
@@ -385,10 +422,14 @@ function PurchaseRow({
   const { t } = useLanguage();
   const colors = useColors();
   const styles = useMemo(() => makeStyles(colors as Colors), [colors]);
-  const historicalAmount = historicalDisplay
-    ? historicalPurchaseAmountCopy(historicalDisplay.amount, t)
+  const historicalAmount = historicalMode
+    ? historicalPurchaseAmountCopy(
+        historicalDisplay?.amount ?? null,
+        historicalDisplayStatus,
+        t,
+      )
     : null;
-  const displayAmount = historicalDisplay
+  const displayAmount = historicalMode
     ? null
     : ANCHOR_DISPLAY
       ? anchorPurchaseDisplayAmount(unit.expenses, displayCurrency, rateAt)
@@ -504,13 +545,17 @@ function PurchaseRow({
 
   const renderSearchItem = (expense: Expense) => {
     const matched = matchingIds.has(expense.id);
-    const historicalExpense = historicalDisplay?.expenses.find(
-      (item) => item.expense === expense,
-    );
-    const historicalItemAmount = historicalExpense
-      ? historicalExpenseAmountCopy(historicalExpense.amount, t)
+    const historicalExpense = historicalMode
+      ? historicalDisplay?.expenses.find((item) => item.expense === expense)
+      : undefined;
+    const historicalItemAmount = historicalMode
+      ? historicalExpenseAmountCopy(
+          historicalExpense?.amount ?? null,
+          historicalDisplayStatus,
+          t,
+        )
       : null;
-    const itemAmount = historicalExpense
+    const itemAmount = historicalMode
       ? null
       : ANCHOR_DISPLAY
         ? anchorPurchaseDisplayAmount([expense], displayCurrency, rateAt)
@@ -856,6 +901,8 @@ function HomeScreenContent({
       searchQuery,
     ],
   );
+  const historicalInputRef = useRef(historicalInput);
+  historicalInputRef.current = historicalInput;
   const historicalSnapshotOwned = historicalHomeSnapshotOwnedBy(
     historicalSnapshot,
     historicalInput,
@@ -882,6 +929,20 @@ function HomeScreenContent({
     historicalLifecycle.setInput(historicalInput);
     setHistoricalSnapshot(historicalLifecycle.getState());
   }, [historicalInput, historicalLifecycle]);
+
+  const refreshCurrentHistorical = useCallback(() => {
+    const input = historicalInputRef.current;
+    const current = historicalLifecycle.getState();
+    if (
+      !input.active ||
+      !historicalActiveRef.current ||
+      !historicalHomeSnapshotOwnedBy(current, input)
+    ) {
+      return;
+    }
+    historicalLifecycle.refresh();
+    setHistoricalSnapshot(historicalLifecycle.getState());
+  }, [historicalLifecycle]);
 
   useEffect(() => {
     // React Strict Mode replays effects without discarding refs. Defer disposal
@@ -1135,20 +1196,17 @@ function HomeScreenContent({
   useFocusEffect(
     useCallback(() => {
       void loadExpenses(visibleMonth);
-      if (
-        refreshHistoricalOnFocusRef.current &&
-        historicalActiveRef.current
-      ) {
-        refreshHistoricalOnFocusRef.current = false;
-        historicalLifecycle.refresh();
-        setHistoricalSnapshot(historicalLifecycle.getState());
+      const refreshAfterEdit = refreshHistoricalOnFocusRef.current;
+      refreshHistoricalOnFocusRef.current = false;
+      if (refreshAfterEdit) {
+        refreshCurrentHistorical();
       }
       return () => {
         // Leaving the screen (blur) or unmounting supersedes the in-flight focus
         // load so a late response cannot apply after the user has moved on.
         expenseRequestRef.current += 1;
       };
-    }, [historicalLifecycle, loadExpenses, retryKey, visibleMonth]),
+    }, [loadExpenses, refreshCurrentHistorical, retryKey, visibleMonth]),
   );
 
   const purchaseSearchIndex = useMemo(
@@ -1189,7 +1247,9 @@ function HomeScreenContent({
   const historicalRetrieval = historicalSnapshotOwned
     ? historicalSnapshot.retrieval
     : null;
-  const historicalLoaded = historicalRetrieval
+  const historicalLoaded =
+    historicalRetrieval &&
+    historicalRetrieval.capability.status !== 'unavailable'
     ? historicalLoadedResult(historicalRetrieval.search)
     : null;
   const historicalDisplayResult =
@@ -1205,11 +1265,23 @@ function HomeScreenContent({
   }, [historicalLoaded?.groups]);
   const historicalDisplayByKey = useMemo(() => {
     const displays = new Map<string, HistoricalPurchaseDisplay>();
+    if (historicalDisplayResult?.currency !== homeCurrency) {
+      return displays;
+    }
+    const ownedGroups = new Map(
+      (historicalLoaded?.groups ?? []).map((group) => [
+        historicalPresentationKey(group),
+        group,
+      ] as const),
+    );
     for (const item of historicalDisplayResult?.groups ?? []) {
-      displays.set(historicalPresentationKey(item.group), item);
+      const key = historicalPresentationKey(item.group);
+      if (ownedGroups.get(key) === item.group) {
+        displays.set(key, item);
+      }
     }
     return displays;
-  }, [historicalDisplayResult?.groups]);
+  }, [historicalDisplayResult, historicalLoaded?.groups, homeCurrency]);
 
   const groups = useMemo(
     () => groupExpensesByDate(visibleExpenses),
@@ -1619,15 +1691,19 @@ function HomeScreenContent({
               })}
             </View>
           ) : null}
-          {historicalSearchActive && historicalLoaded ? (
-            <View style={styles.searchStatus}>
-              <Text style={styles.searchResultCount}>
-                {t('home.historyLoadedCount', {
-                  count: historicalLoaded.purchaseCount,
-                })}
-              </Text>
-              <Text style={styles.searchHint}>{t('home.historyScopeHint')}</Text>
-            </View>
+          {historicalSearchActive ? (
+            historicalLoaded ? (
+              <View style={styles.searchStatus}>
+                <Text style={styles.searchResultCount}>
+                  {t('home.historyLoadedCount', {
+                    count: historicalLoaded.purchaseCount,
+                  })}
+                </Text>
+                <Text style={styles.searchHint}>
+                  {t('home.historyScopeHint')}
+                </Text>
+              </View>
+            ) : null
           ) : searchActive && datasetReady && !loading && !errorMessage ? (
             <View style={styles.searchStatus}>
               <Text style={styles.searchResultCount}>
@@ -1728,8 +1804,8 @@ function HomeScreenContent({
         }
         const search = historicalRetrieval.search;
         if (
-          search.status === 'success-empty' ||
-          search.status === 'idle'
+          historicalRetrieval.capability.status === 'available' &&
+          (search.status === 'success-empty' || search.status === 'idle')
         ) {
           return (
             <View style={styles.emptyState}>
@@ -1899,15 +1975,27 @@ function HomeScreenContent({
       return null;
     }
     const { search } = historicalRetrieval;
+    if (historicalRetrieval.capability.status === 'unavailable') {
+      return null;
+    }
     if (search.status === 'pagination-failure') {
+      const refreshRequired = search.error.kind === 'invalid-response';
       return (
         <View style={styles.historicalFooter}>
           <StatusBanner
             action={{
-              label: t('home.retry'),
-              onPress: historicalLifecycle.retrySearch,
+              label: t(
+                refreshRequired ? 'home.historyRefreshResults' : 'home.retry',
+              ),
+              onPress: refreshRequired
+                ? historicalLifecycle.refresh
+                : historicalLifecycle.retrySearch,
             }}
-            message={t('home.historyPaginationFailed')}
+            message={t(
+              refreshRequired
+                ? 'home.historyPaginationRefreshRequired'
+                : 'home.historyPaginationFailed',
+            )}
             tone="error"
           />
         </View>
@@ -2018,6 +2106,7 @@ function HomeScreenContent({
         // failure after mutations began (including the receipt kept because
         // linked expenses remain) reports the honest partial-delete message.
         if (mountedRef.current) {
+          refreshCurrentHistorical();
           await loadExpenses(visibleMonthRef.current, {
             showLoading: false,
             failMessage: deletionFailed
@@ -2027,10 +2116,6 @@ function HomeScreenContent({
               ? () => setPurchaseErrorMessage(t('home.deleteErrorPartial'))
               : undefined,
           });
-          if (historicalSearchActive && mountedRef.current) {
-            historicalLifecycle.refresh();
-            setHistoricalSnapshot(historicalLifecycle.getState());
-          }
         }
       } else if (mountedRef.current) {
         // Nothing was mutated: surface the honest safety message and leave the
@@ -2173,6 +2258,12 @@ function HomeScreenContent({
                               ? historicalDisplayByKey.get(stateKey)
                               : undefined
                           }
+                          historicalDisplayStatus={
+                            historicalSnapshotOwned
+                              ? historicalSnapshot.display.status
+                              : 'inactive'
+                          }
+                          historicalMode={historicalSearchActive}
                           matchingExpenses={
                             historicalSearchActive
                               ? historicalMatchesByKey.get(stateKey) ?? []

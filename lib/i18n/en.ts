@@ -174,6 +174,9 @@ export const en = {
     historySearchFailed: "Couldn't search all history. Try again.",
     historyPaginationFailed:
       "Couldn't load more purchases. Previously loaded results are still shown.",
+    historyPaginationRefreshRequired:
+      'Results changed while loading more purchases. Refresh the search.',
+    historyRefreshResults: 'Refresh results',
     historyInvalidQuery: 'This search query cannot be used.',
     historyTooLarge:
       'This search returned too much data. Try a more specific query.',

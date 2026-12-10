@@ -67,6 +67,9 @@ describe('Home search localization (real i18n)', () => {
       expect(translate('en', 'home.historyAmountUnavailable')).toBe(
         'Unavailable',
       );
+      expect(translate('en', 'home.historyRefreshResults')).toBe(
+        'Refresh results',
+      );
     });
 
     test('matching-item accessibility label interpolates the name', () => {
@@ -136,6 +139,9 @@ describe('Home search localization (real i18n)', () => {
       );
       expect(translate('ru', 'home.historyAmountUnavailable')).toBe(
         'Недоступно',
+      );
+      expect(translate('ru', 'home.historyRefreshResults')).toBe(
+        'Обновить результаты',
       );
     });
 
