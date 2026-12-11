@@ -1,24 +1,22 @@
 # HANDOFF — Fintrack
-_Обновлено: 2026-12-11 · автор витка: Claude · задача: SEARCH-02F.1A (preflight + recovery tooling, без изменений приложения)_
+_Обновлено: 2026-12-11 · автор витка: Claude · задача: SEARCH-02F.1B (migration history audit, read-only)_
 
 Это краткая дельта. Долгий контекст и обязательные правила — в `README.md` и `AGENTS.md`.
 
 ## Где мы
 
-SEARCH-02E.1 закрыл подтверждённые integration gaps исторического поиска на Home. Архитектура 02E сохранена, `HISTORICAL_SEARCH_UI=false`, действующий месячный SEARCH-01 не изменён. Обе search-миграции по-прежнему **не применены** к развёрнутой базе; пользовательский scope «Вся история» скрыт. Следом — SEARCH-02F после действий владельца.
+SEARCH-02E.1 закрыл подтверждённые integration gaps исторического поиска на Home; архитектура 02E сохранена, `HISTORICAL_SEARCH_UI=false`, месячный SEARCH-01 не изменён. Обе search-миграции по-прежнему **не применены** к развёрнутой базе (проверено прямым запросом), пользовательский scope «Вся история» скрыт. Из четырёх prerequisite SEARCH-02F.1 закрыты два: backup/recovery (02F.1A) и история миграций (02F.1B). Остаются runtime compatibility и запас по storage.
 
 ## Только что сделано
 
-- Historical status изолирован от monthly status: checking/debounce/loading/error больше не проваливаются в месячный zero-count; empty показывается только для owned successful-empty или normalization-empty при доступной capability. Missing infrastructure скрывает retained pages и не выглядит успехом.
-- `PurchaseRow` получает explicit historical mode + owned display status. Historical строки никогда не используют monthly `rateAt`/legacy snapshot при отсутствующей projection; failure снимает unresolved spinner, retry возвращает loading только нужным строкам, а complete/partial/unavailable/invalid/zero остаются различимыми.
-- Projection принимается только при совпадении current loaded-group object identity и display currency; account/query/scope ownership по-прежнему проверяется до render через composed lifecycle.
-- Pagination recovery типизирована по `HistoricalSearchError.kind`: network/timeout повторяет failed cursor с сохранением страниц, `invalid-response` запускает полный refresh, missing RPC/foundation не показывает inert retry и предлагает месячный scope через capability state.
-- Mutation completion проверяет текущий historical owner/scope и инвалидирует его сразу, до независимого monthly reload. Смена scope/account не оживляет старый query; edit-return intent очищается при первом focus. BUG-15 membership guards и persisted ids не менялись.
-- Исправлен deployment reference: реальные миграции — `20261203000000_search_normalization_v1.sql` и `20261203010000_search_purchases_v1.sql`.
+- Сверены все шесть до-search миграций с фактической схемой production: 97 проверок, 0 расхождений. Проверялись объекты, колонки с типами и defaults, constraints, индексы, функции, триггеры, RLS-флаги, политики, ACL, seed-данные и обязательные преобразования данных — существование таблиц как доказательство не использовалось.
+- Найдено главное: таблицы истории миграций в production **нет вообще** — схема `supabase_migrations` отсутствует. База собиралась вне CLI-учёта, поэтому `db push` считал бы непримененными все восемь миграций.
+- Предложена точная последовательность repair; исполнение, DDL, push и deploy не выполнялись.
+- Production — только чтение, через временные учётные данные Supabase CLI; приложение, миграции и схема не менялись. Новый бэкап не снимался: проверенная процедура 02F.1A переиспользована как есть.
 
 ## Состояние origin/main
 
-Принятый baseline: `90baea0c16a9b28ba1d3443b2859ba2cd674d113` (SEARCH-02E, CI 72 suites / 1696 tests, run 48404287891). SEARCH-02E.1 проверен локально: `npm run typecheck` и полный Jest — 72 suites / 1706 tests. Contribution готовится одним commit; production access, deploy и migration application не выполнялись.
+Принятый baseline: `f8b77fccb3eaaf690b97c65f46242092941bd238` (SEARCH-02F.1A, CI run 48788834588 — typecheck/tests, search migration PG15+PG17, normalization parity PG15+PG17). Этот виток — аудит без изменений кода.
 
 ## Preflight SEARCH-02F.1A — backup: PASS
 
@@ -42,15 +40,47 @@ SEARCH-02E.1 закрыл подтверждённые integration gaps исто
 
 **Требование остаётся:** непосредственно перед применением миграций нужна **свежая** проверенная точка восстановления; эта не переносится.
 
-**Оставшиеся prerequisite SEARCH-02F.1 не закрыты:** история миграций, runtime compatibility, запас по storage.
+## Preflight SEARCH-02F.1B — история миграций: GO (repair предложен, не выполнен)
+
+**Состояние истории.** Схемы `supabase_migrations` в production нет, таблицы `schema_migrations` нет (проверено прямым запросом; `to_regclass` → absent). Свои таблицы миграций есть только у платформенных схем `auth`, `realtime`, `storage`. То есть учёта миграций проекта в базе никогда не было, а `supabase db push` сейчас считал бы непримененными все восемь файлов и остановился бы на первом конфликте — две search-миграции он бы не достиг.
+
+**Результат сверки шести до-search миграций** (97 проверок, 0 расхождений; существование таблиц как доказательство не использовалось):
+
+| Миграция | Вердикт | Проверок |
+| --- | --- | --- |
+| `20260729000000_phase_0_foundation` | применена полностью; `categories_slug_key` законно снят 20261115 | 57 |
+| `20260802000000_item_categorization` | применена полностью | 16 |
+| `20260802010000_item_display_names` | применена полностью | 2 |
+| `20260803000000_merchant_brand_labels` | применена полностью | 1 |
+| `20261107000000_feedback` | применена полностью | 8 |
+| `20261115000000_per_account_categories` | применена полностью, включая все четыре преобразования данных | 11 |
+| `20261203000000_search_normalization_v1` | **не применена** (функций и generated-колонок нет) | 2 |
+| `20261203010000_search_purchases_v1` | **не применена** | — |
+
+Частично применённых и непроверяемых миграций нет. Схема `public` содержит ровно то, что создают шесть файлов: 9 таблиц, 92 колонки, 44 constraints, 16 индексов, 19 политик, 2 функции, 4 триггера `updated_at` плюс auth-триггер — ни одного лишнего объекта, ни одного отсутствующего, то есть правок в обход репозитория не было. Преобразования данных 20261115 подтверждены собственными проверочными запросами миграции: ни один expense, subscription или dictionary rule не ссылается на шаблонную категорию, у каждого аккаунта ровно одна персональная `uncategorized`, ни один аккаунт не ниже шаблонного набора. Это совпадает с подтверждением владельца от 2026-11-17 в `AGENTS.md`.
+
+**Нюансы, которые не являются дефектами.** `create extension if not exists pgcrypto` в 20260729 был no-op: расширение предустановлено платформой в схеме `extensions` (1.3). Grants ни одна миграция не задаёт — ACL у всех нужных таблиц одинаковые платформенные (`postgres`/`anon`/`authenticated`/`service_role`), поэтому контролем доступа остаётся RLS, включённая на всех девяти таблицах.
+
+**Предложенная последовательность repair** (не выполнялась; выполняет владелец, перед ней — свежая точка восстановления):
+
+1. `npx supabase migration repair --status applied 20260729000000 20260802000000 20260802010000 20260803000000 20261107000000 20261115000000 --remote`
+2. `npx supabase migration list --remote` — ожидается: шесть версий есть и локально, и удалённо; `20261203000000` и `20261203010000` только локально.
+3. Контроль в SQL: `select version from supabase_migrations.schema_migrations order by version` — ровно шесть строк, обе search-версии отсутствуют.
+
+Версии search-миграций в repair **не включать** — они должны остаться pending; `db push` в этот шаг не входит. Первым действием CLI сам создаст `supabase_migrations.schema_migrations` (`create schema if not exists`, `create table if not exists`, затем `insert ... (version, name, statements)` — проверено по бинарю CLI 3.0.0); это единственная запись в production на этом шаге, данные приложения она не касается.
+
+**Ограничение, важное для восстановления:** `supabase_migrations` исключена из обоих дампов (schema и data), поэтому проверенная точка восстановления историю миграций **не содержит**. После любого restore repair придётся повторить.
+
+**Prerequisite для recovery-инструментов (SEARCH-02F.2, записаны, не реализованы):** fail closed на неожидаемых ошибках restore и небезопасном SQL; сверка числа строк в `auth` и `storage`; гарантированная очистка sandbox при сбое; плюс найденное здесь — отдельная фиксация истории миграций, раз дамп её не покрывает.
 
 ## Следующий шаг
 
-**SEARCH-02F.1** — закрыть три оставшихся prerequisite: история миграций, runtime compatibility, запас по storage. Backup/recovery закрыт, но непосредственно перед применением нужна свежая точка восстановления. Затем **SEARCH-02F** — владелец применяет и проверяет `20261203000000_search_normalization_v1.sql` и `20261203010000_search_purchases_v1.sql`; затем отдельным contribution включить `HISTORICAL_SEARCH_UI=true` и живьём проверить Web/Android: scope/status isolation, years, pagination recovery, FX failure/retry, edit/delete invalidation и capability fallback.
+**SEARCH-02F.1** — закрыть два оставшихся prerequisite: runtime compatibility и запас по storage. Затем repair истории миграций по последовательности выше и **SEARCH-02F** — владелец применяет и проверяет `20261203000000_search_normalization_v1.sql` и `20261203010000_search_purchases_v1.sql`, имея свежую проверенную точку восстановления. Затем отдельным contribution включить `HISTORICAL_SEARCH_UI=true` и живьём проверить Web/Android: scope/status isolation, years, pagination recovery, FX failure/retry, edit/delete invalidation и capability fallback.
 
 ## Открытые решения и риски
 
 - Gate нельзя включать до подтверждения обеих миграций. Даже после включения клиент probe actual capability и безопасно оставляет месячный поиск при missing foundation/RPC.
+- `db push` без repair истории не даёт тихой порчи, но и не доходит до search-миграций: он упрётся в уже существующие объекты. Repair снимает именно это.
 - Отдельные keyset-вызовы не являются transaction snapshot; `invalid-response` теперь требует refresh. Sparse FX dates сохраняют полный paginated min/max range-read с bounded lookback.
 - Category search raw-only до BUG-5. Сохранены residual BUG-15, FX-LATEST-01, REPORTS-02.3 и SEARCH-03–06.
 - UI проверен автоматизированно с controlled backend/rate/mutation boundaries; живой Web/Android audit не выполнялся и остаётся обязательным для SEARCH-02F.
@@ -58,6 +88,7 @@ SEARCH-02E.1 закрыл подтверждённые integration gaps исто
 ## Не трогать
 
 - Не включать `HISTORICAL_SEARCH_UI` и не заявлять production availability до применения/проверки обеих миграций и живого аудита.
+- Не включать search-версии в repair истории и не запускать `db push` до закрытия prerequisite и снятия свежей точки восстановления.
 - Не менять frozen anchors, monthly/secondary Home FX, migrations/RPC, rate providers или financial rows.
 - Missing rate/projection/anchor не превращать в ноль и не пересчитывать через monthly path; partial subtotal не показывать как полный итог.
 - Не ослаблять BUG-15 delete protections и не отправлять presentation keys в БД.
