@@ -1,0 +1,83 @@
+-- Comparable inventory. Identical SQL is run against production (inside an
+-- exported repeatable-read snapshot) and against the restored sandbox.
+-- @OUT@ is replaced with the output directory for that side.
+\pset format unaligned
+\pset tuples_only on
+\pset null ''
+
+select current_setting('server_version') \g @OUT@/01_server_version.txt
+
+select datcollate || '|' || datctype || '|' || pg_encoding_to_char(encoding)
+  from pg_database where datname = current_database() \g @OUT@/02_locale.txt
+
+select e.extname || '|' || e.extversion
+  from pg_extension e order by 1 \g @OUT@/03_extensions.txt
+
+select t.table_name || '|' || t.table_type
+  from information_schema.tables t
+  where t.table_schema = 'public' order by 1 \g @OUT@/10_tables.txt
+
+select table_name || '|' || column_name || '|' || data_type || '|'
+       || coalesce(character_maximum_length::text,'') || '|'
+       || coalesce(numeric_precision::text,'') || '|' || coalesce(numeric_scale::text,'') || '|'
+       || is_nullable || '|' || coalesce(column_default,'') || '|'
+       || is_generated || '|' || coalesce(generation_expression,'')
+  from information_schema.columns
+  where table_schema = 'public'
+  order by table_name, ordinal_position \g @OUT@/11_columns.txt
+
+select conrelid::regclass::text || '|' || conname || '|' || pg_get_constraintdef(oid)
+  from pg_constraint
+  where connamespace = 'public'::regnamespace
+  order by 1 \g @OUT@/12_constraints.txt
+
+select tablename || '|' || indexname || '|' || indexdef
+  from pg_indexes where schemaname = 'public' order by 1 \g @OUT@/13_indexes.txt
+
+select c.relname || '|' || c.relrowsecurity::text || '|' || c.relforcerowsecurity::text
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relkind in ('r','p')
+  order by 1 \g @OUT@/14_rls.txt
+
+select tablename || '|' || policyname || '|' || permissive || '|' || roles::text || '|'
+       || cmd || '|' || coalesce(qual,'') || '|' || coalesce(with_check,'')
+  from pg_policies where schemaname = 'public' order by 1 \g @OUT@/15_policies.txt
+
+select p.proname || '|' || pg_get_function_identity_arguments(p.oid) || '|'
+       || p.prosecdef::text || '|' || coalesce(p.proconfig::text,'') || '|'
+       || coalesce(array_to_string(p.proacl,','),'(default)')
+  from pg_proc p where p.pronamespace = 'public'::regnamespace order by 1 \g @OUT@/16_functions.txt
+
+select c.relname || '|' || c.relkind::text || '|' || coalesce(array_to_string(c.relacl,','),'(default)')
+  from pg_class c join pg_namespace n on n.oid = c.relnamespace
+  where n.nspname = 'public' and c.relkind in ('r','p','v','m','S')
+  order by 1 \g @OUT@/17_acls.txt
+
+select t.table_name || '|' ||
+       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from public.%I', t.table_name), false, true, '')))[1]::text
+  from information_schema.tables t
+  where t.table_schema = 'public' and t.table_type = 'BASE TABLE'
+  order by 1 \g @OUT@/20_row_counts.txt
+
+select coalesce(original_currency,'(null)') || '|' || count(*)::text || '|'
+       || coalesce(sum(original_amount)::text,'') || '|'
+       || coalesce(sum(amount_eur)::text,'') || '|'
+       || count(*) filter (where amount_eur is null)::text || '|'
+       || coalesce(sum(amount_rsd)::text,'') || '|'
+       || coalesce(sum(amount_usd)::text,'') || '|'
+       || coalesce(min(occurred_on)::text,'') || '|' || coalesce(max(occurred_on)::text,'')
+  from public.expenses group by original_currency order by 1 \g @OUT@/21_expenses_by_currency.txt
+
+select coalesce(currency,'(null)') || '|' || count(*)::text || '|' || coalesce(sum(amount)::text,'')
+  from public.subscriptions group by currency order by 1 \g @OUT@/22_subscriptions_by_currency.txt
+
+select coalesce(currency,'(null)') || '|' || count(*)::text || '|' || coalesce(sum(total)::text,'')
+  from public.receipts group by currency order by 1 \g @OUT@/23_receipts_by_currency.txt
+
+select count(*)::text || '|' || count(distinct user_id)::text || '|'
+       || count(distinct original_currency)::text || '|'
+       || coalesce(sum(amount_eur)::text,'') || '|'
+       || count(*) filter (where amount_eur is null)::text
+  from public.expenses \g @OUT@/24_expenses_totals.txt
+
+select count(*)::text from public.categories where user_id is null \g @OUT@/25_template_categories.txt
