@@ -13,8 +13,9 @@ See "Scope" below.
 Everything fails closed. A verification step that could not be executed is never
 treated as one that passed: an unexpected restore error, an unreachable sandbox,
 a dump pass that failed inside a pipeline, an incomplete foreign-key scan or an
-unsafe statement in the artifact all stop the run with `[BLOCKED]`, and only a
-run that reaches the end prints `PASS`. `selftest.sh` proves this on synthetic
+unsafe statement in the artifact all stop the run with `[BLOCKED]`. `PASS` is
+printed only by a run that reached the end *and* cleaned up after itself, and
+only against a sandbox it proved it owns. `selftest.sh` proves this on synthetic
 data, including the failure paths.
 
 ## Files
@@ -28,8 +29,9 @@ data, including the failure paths.
 | `inventory.sql.tmpl` | the inventory both sides run: schema, data invariants, auth/storage row counts, migration history |
 | `bootstrap.sql` | the platform roles, schemas and extensions a restore target must already have |
 | `compare.sh` | compares the restored sandbox against the source inventory |
-| `verify-restore.sh` | the orchestrator: provision, capture or reuse, verify, gate, restore, classify, compare, document |
-| `verify-trigger.sh` | verifies the corrected restore procedure, including the auth trigger remedy |
+| `verify-restore.sh` | the orchestrator: provision, capture or reuse, verify, gate, restore, classify, compare, replay the auth-trigger remedy, document |
+| `auth-trigger.sh` | the auth-trigger remedy and its functional proof, shared by the orchestrator and the standalone check |
+| `verify-trigger.sh` | the same remedy against an existing artifact, with its recorded plaintext digest |
 | `expected-restore-errors.txt` | the only restore errors allowed to occur; anything else fails the run |
 | `selftest.sh`, `selftest-platform.sql`, `selftest-data.sql` | synthetic end-to-end and failure-path tests |
 
@@ -53,8 +55,8 @@ Every machine-specific path comes from the environment; nothing is hardcoded.
 | --- | --- |
 | `PG_BIN` | PostgreSQL 17 `bin` directory, POSIX-style (`/c/...` on Git Bash) |
 | `GNUPG_RUN` | Throwaway GnuPG home, created if absent. **Keep it short**: the agent socket path has a ~108 character limit, which a temp-directory path exceeds |
-| `SANDBOX_DIR` | Directory for the throwaway cluster; destroyed on every exit path |
-| `SANDBOX_PORT` | Sandbox port, default `55433` |
+| `SANDBOX_DIR` | Directory for the throwaway cluster; destroyed on every exit path. It must be absolute, must not be a drive root or the home directory, and must not contain this tooling, the work directory or the artifacts. A run claims it by writing a `.fintrack-recovery-sandbox` marker: an existing directory that is not empty and has no marker is refused, not deleted |
+| `SANDBOX_PORT` | Sandbox port, default `55433`. Refused if anything already answers there |
 | `REC_SANDBOX_DB` | Sandbox database name, default `fintrack_restore` |
 | `SUPABASE_REF` | Supabase project ref |
 | `SUPABASE_REGION` | Recorded in the manifest only |
@@ -66,6 +68,18 @@ Every machine-specific path comes from the environment; nothing is hardcoded.
 
 `GNUPG_RUN` needs a `gpg-agent.conf` with a pinentry program, a timeout and
 cache TTLs. The passphrase is entered there and nowhere else.
+
+On Git Bash the two toolchains want different path forms, and both are checked
+by nothing but the resulting error message, so get them right first:
+
+- **Work directory, artifact directory and `SANDBOX_DIR`: native Windows form**
+  (`C:/Users/...`). The EDB PostgreSQL binaries are native, and a `/c/...` path
+  written into a `\g` meta-command inside a generated SQL file reaches `psql`
+  unconverted and resolves against the current drive.
+- **`GNUPG_RUN`: POSIX form** (`/c/Users/...`). Git for Windows ships an
+  MSYS-built GnuPG, which treats `C:/Users/...` in `GNUPGHOME` as a *relative*
+  path and looks for the keyring under the current directory.
+- `PG_BIN` is only ever used by the shell, so either form works there.
 
 ## Procedure
 
@@ -114,9 +128,14 @@ create trigger on_auth_user_created_seed_categories
 ```
 
 Without this, a restored database will not seed categories for newly created
-accounts. `verify-trigger.sh` recreates it from the backup's own statement,
-compares the resulting definition, and proves it works with a synthetic account
-that it then deletes.
+accounts, which is why the remedy is part of the verdict rather than a separate
+exercise: `verify-restore.sh` replays it as phase 4b, after the comparison, and
+cannot report `PASS` without it. The shared implementation in `auth-trigger.sh`
+recreates the trigger from the backup's own statement, compares the resulting
+definition against `pg_get_triggerdef`, checks that it fires normally, and proves
+it works with one synthetic account that it then deletes, asserting the category
+count returns to its pre-test value. `verify-trigger.sh` runs the same check
+against an existing artifact and its recorded digest, without a capture.
 
 ## Migration history
 
@@ -149,12 +168,25 @@ scan that silently produced nothing cannot read as a clean result — and the
 absence of any outbound-capable extension, foreign server, untrusted language or
 event trigger.
 
+Then the recovery procedure itself: the auth trigger is recreated from the
+artifact's own statement and proven to seed a full personal category set for a
+new account, which is the difference between a database that restored and a
+database that works.
+
 Differences recorded but not asserted equal: server patch version, database
 `datcollate`/`datctype`, and platform-only extensions such as `supabase_vault`.
 Each is still required to be non-empty on both sides.
 
 ## Fail-closed safeguards
 
+- **The sandbox, and only the sandbox.** Before anything is created or
+  destroyed, the directory is claimed by marker file and the port is proven free
+  with `pg_isready`; once the cluster is up, its own `data_directory` is matched
+  against the sandbox path before a single destructive statement runs. Cleanup
+  is gated on the same two facts: the `DROP DATABASE` happens only if ownership
+  was proven, and the directory is removed only if this run created it. A port
+  collision or a mistyped `SANDBOX_DIR` therefore costs an unrelated cluster
+  nothing — it stops the run instead.
 - **Unsafe SQL, before execution.** The decrypted stream is scanned before a
   single statement runs and before the sandbox database exists: `COPY ... FROM
   PROGRAM`, server-side file I/O, large-object file access, `dblink`/FDW use,
@@ -162,7 +194,17 @@ Each is still required to be non-empty on both sides.
   triggers, `ALTER SYSTEM`, `psql` shell escapes, and any `CREATE EXTENSION`
   outside a short allowlist. `COPY` data blocks are excluded from the scan, so
   row text cannot trip it; `selftest.sh` keeps a row whose text contains those
-  constructs to prove both halves of that rule.
+  constructs to prove both halves of that rule. The number of lines scanned is
+  asserted against the landmark census, and a scan that exits non-zero — a
+  missing or crashing scanner, a broken pipe — is reported as a failure of the
+  gate itself, never as a clean stream.
+  **What this gate is not:** a SQL security boundary. It is defence in depth on
+  an artifact this tooling produced from `pg_dump` output, integrity-protected
+  and decryptable only with the owner's passphrase; its job is to catch a
+  surprising or corrupted statement before it runs with superuser rights. It
+  matches line by line without parsing SQL, so a dollar-quoted body, a statement
+  split across lines, dynamic SQL or `INSERT`-format data could carry something
+  past it. Restoring genuinely untrusted SQL needs a disposable machine instead.
 - **Restore errors.** Every distinct error from the restore must match a pattern
   in `expected-restore-errors.txt`. Anything else stops the run. Error text is
   redacted — `DETAIL:` payloads and unique-violation key values are dropped —
@@ -179,6 +221,11 @@ Each is still required to be non-empty on both sides.
   failure and on interruption, through a trap on `EXIT`, `INT`, `TERM` and `HUP`.
   Cleanup is idempotent and reports `[CLEANUP INCOMPLETE]` with a non-zero status
   if anything survives.
+- **The verdict comes last.** `PASS` is printed by the exit handler, after
+  cleanup, and only if cleanup succeeded. A run that passed every check but left
+  production rows behind in a plaintext data directory reports
+  `[RESULT] FAIL  every check passed, but cleanup did not complete` and exits
+  non-zero. Nothing in the body of a script prints `PASS`.
 
 ## Self-test
 
@@ -194,8 +241,13 @@ history, and these failure paths, none of which may print `PASS`:
 | a statement that conflicts with the restored schema | the restore-error classifier |
 | the history part removed from the artifact | the part census |
 | one `auth` row removed from the artifact | the auth row-count comparison |
+| the trigger statement removed from the artifact | the auth-trigger remedy in phase 4b |
 | the sandbox unreachable during comparison | `BLOCKED|fk_orphans`, never `MATCH` |
 | `SIGINT` or `SIGTERM` mid-run | a non-zero exit with the sandbox, GnuPG home and temporaries gone |
+| `SANDBOX_DIR` pointing at the synthetic source cluster | the marker check, with that cluster still running and its rows unchanged |
+| `SANDBOX_PORT` pointing at the synthetic source cluster | `pg_isready`, with no database dropped on it, ownership never having been proven |
+| a registered path that cannot be removed | `[CLEANUP INCOMPLETE]` and no `PASS`, although every check passed |
+| a SQL scanner that exits non-zero | the gate's own exit code 2, not a clean stream |
 
 It needs no production access and writes nothing outside its scratch root, which
 it destroys at the end. It is the one place a passphrase may come from a file,

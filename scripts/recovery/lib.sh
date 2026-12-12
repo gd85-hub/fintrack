@@ -58,6 +58,102 @@ rec_grep_absent() {
   if grep -qiE "$2" "$3" 2>/dev/null; then rec_die "$1"; fi
 }
 
+# ------------------------------------------------------- path normalisation ---
+# Windows reports data_directory as "C:/...", while these scripts hold "/c/..."
+# paths. Comparing those as strings would make the ownership assertion below
+# unprovable, so both sides go through one canonical form.
+rec_path_key() {
+  local p="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    p="$(cygpath -m -a "$p" 2>/dev/null || printf '%s' "$p")"
+  elif command -v realpath >/dev/null 2>&1; then
+    p="$(realpath -m "$p" 2>/dev/null || printf '%s' "$p")"
+  fi
+  p="$(printf '%s' "$p" | tr '\\' '/')"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p" | tr 'A-Z' 'a-z'
+}
+
+# ---------------------------------------------------------- sandbox safety ---
+# The throwaway sandbox is the only thing this tooling may destroy, so three
+# facts are established before any destructive statement runs, and the cleanup
+# path is gated on the same facts:
+#   1. the directory is empty, absent, or one this tooling created (marker file);
+#   2. nothing else is already listening on the sandbox port;
+#   3. the cluster answering on that port really runs from our data directory.
+# Without (3) a port collision would point every statement - including the
+# cleanup's DROP DATABASE - at an unrelated cluster.
+REC_SANDBOX_MARKER=".fintrack-recovery-sandbox"
+REC_SANDBOX_CLAIMED=0
+REC_SANDBOX_OWNED=0
+
+# rec_sandbox_claim <dir> [paths that must not live inside it...]
+rec_sandbox_claim() {
+  local dir="$1"; shift
+  case "$dir" in
+    "") rec_die "SANDBOX_DIR is empty" ;;
+    /|[A-Za-z]:|[A-Za-z]:/|[A-Za-z]:\\) rec_die "SANDBOX_DIR must not be a filesystem or drive root: $dir" ;;
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) : ;;
+    *) rec_die "SANDBOX_DIR must be an absolute path, got: $dir" ;;
+  esac
+  local key depth p pkey
+  key="$(rec_path_key "$dir")"
+  depth="$(printf '%s\n' "${key#/}" | awk -F/ '{print NF}')"
+  [ "${depth:-0}" -ge 2 ] || rec_die "SANDBOX_DIR is too close to the filesystem root to be a scratch directory: $dir"
+  [ "$key" != "$(rec_path_key "${HOME:-/nonexistent-home}")" ] \
+    || rec_die "SANDBOX_DIR must not be the home directory: $dir"
+  for p in "$@"; do
+    [ -n "$p" ] || continue
+    pkey="$(rec_path_key "$p")"
+    case "$pkey" in
+      "$key"|"$key"/*)
+        rec_die "SANDBOX_DIR contains $p; the sandbox is deleted on every exit path and must not hold the tooling, the work directory or the artifacts" ;;
+    esac
+  done
+
+  if [ -e "$dir" ]; then
+    [ -d "$dir" ] || rec_die "SANDBOX_DIR exists and is not a directory: $dir"
+    if [ -f "$dir/$REC_SANDBOX_MARKER" ]; then
+      rec_stop_cluster "$dir/data"
+    elif [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then
+      rec_die "SANDBOX_DIR exists, is not empty and carries no $REC_SANDBOX_MARKER marker: refusing to reuse or delete a directory this tooling did not create ($dir)"
+    fi
+    rec_remove_path "$dir" || rec_die "cannot clear the previous sandbox directory $dir"
+  fi
+  mkdir -p "$dir" || rec_die "cannot create the sandbox directory $dir"
+  printf 'fintrack recovery sandbox\ncreated %s by pid %s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" > "$dir/$REC_SANDBOX_MARKER" \
+    || rec_die "cannot write the sandbox marker in $dir"
+  REC_SANDBOX_CLAIMED=1
+  printf '  sandbox directory claimed: %s (marker written)\n' "$dir"
+}
+
+rec_assert_port_free() {
+  local port="$1" rc=0
+  "${PG_BIN}/pg_isready" -h 127.0.0.1 -p "$port" -t 5 -q >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) rec_die "port $port already has a PostgreSQL server accepting connections: the sandbox must never share a port with another cluster" ;;
+    1) rec_die "port $port already has a PostgreSQL server (it rejects connections): refusing to start the sandbox there" ;;
+    2) printf '  port %s is free (pg_isready: no response)\n' "$port" ;;
+    *) rec_die "pg_isready could not check port $port (exit $rc)" ;;
+  esac
+}
+
+# rec_sandbox_assert_owned <sandbox-dir> <psql command including -d ...>
+rec_sandbox_assert_owned() {
+  local dir="$1"; shift
+  local reported want got
+  reported="$(rec_capture "sandbox data_directory probe" "$@" -At -c "select current_setting('data_directory')")"
+  want="$(rec_path_key "$dir/data")"
+  got="$(rec_path_key "$reported")"
+  [ "$want" = "$got" ] \
+    || rec_die "the server on this port runs from '$reported', not from the sandbox at '$dir/data': refusing to run any statement against an unrelated cluster"
+  [ -f "$dir/$REC_SANDBOX_MARKER" ] \
+    || rec_die "the sandbox marker disappeared from $dir: ownership cannot be proven"
+  REC_SANDBOX_OWNED=1
+  printf '  sandbox ownership proven: data_directory is %s\n' "$reported"
+}
+
 # ------------------------------------------------------------- gpg wrappers ---
 # Self-test mode is the only way a passphrase may come from a file, and it is
 # never the production path: production always prompts through pinentry.
@@ -114,11 +210,28 @@ rec_gpg_assert_clean_log() {
 # slip through inside one. Assumes COPY-format data, which is what these dump
 # passes produce; INSERT-format data would be scanned as statements.
 #
-# rec_sql_gate <findings-file>: reads the plaintext stream on stdin, so the gate
-# never needs a plaintext dump on disk. Non-zero when anything is found.
+# WHAT THIS GATE IS. A defence-in-depth check on an artifact that is already
+# trusted: it was produced by this tooling from pg_dump output, it is integrity
+# protected, and it decrypts only with the owner's passphrase. Its job is to
+# catch a surprising statement - a platform object that would reach out of the
+# sandbox, a corrupted or substituted stream - before it executes with
+# superuser rights in a throwaway cluster.
+#
+# WHAT IT IS NOT. It is not a SQL security boundary and must never be relied on
+# as one. It matches line by line without parsing SQL, so a dollar-quoted
+# function body, a statement split across lines, dynamic SQL built at run time,
+# INSERT-format data or an unexpected quoting style can all carry something past
+# it. Restoring genuinely untrusted SQL needs a disposable machine, not this.
+#
+# rec_sql_gate <findings-file> [lines-scanned-file]: reads the plaintext stream
+# on stdin, so the gate never needs a plaintext dump on disk.
+#   0  nothing found
+#   1  findings, listed in the findings file
+#   2  the scan itself could not run: proves nothing, and must stop the run
 rec_sql_gate() {
-  local findings="$1"
-  awk '
+  local findings="$1" linefile="${2:-/dev/null}" rc=0
+  : > "$findings"
+  awk -v linefile="$linefile" '
     BEGIN { in_copy = 0 }
     /^COPY .* FROM stdin;$/ { in_copy = 1; next }
     $0 == "\\."            { in_copy = 0; next }
@@ -140,13 +253,21 @@ rec_sql_gate() {
         if (line !~ allowed) emit("unlisted_extension", line)
       }
     }
+    END { printf "%d\n", NR > linefile }
     function emit(kind, line) {
       gsub(/[[:cntrl:]]/, " ", line)
       if (length(line) > 160) line = substr(line, 1, 160) "..."
       printf "%s|%d|%s\n", kind, NR, line
     }
-  ' > "$findings"
-  [ ! -s "$findings" ]
+  ' >> "$findings" || rc=$?
+  # A scanner that crashed, was not on PATH or died on a broken pipe leaves an
+  # empty findings file, which would otherwise read exactly like a clean stream.
+  if [ "$rc" != "0" ]; then
+    printf 'gate_scanner_failed|0|the scan exited %s\n' "$rc" >> "$findings"
+    return 2
+  fi
+  [ ! -s "$findings" ] || return 1
+  return 0
 }
 
 # --------------------------------------------- restore-error classification ---
@@ -218,13 +339,24 @@ rec_secure_cleanup() {
   REC_CLEANUP_DONE=1
   local leftovers=""
 
+  # Destructive SQL only against a cluster this run proved is its own, and the
+  # directory is removed only if this run created it: a port collision or a
+  # misconfigured SANDBOX_DIR must never cost an unrelated cluster its data.
   if [ -n "$REC_CLEANUP_DB" ] && [ -n "${REC_PSQL:-}" ]; then
-    # shellcheck disable=SC2086
-    $REC_PSQL -d postgres -c "drop database if exists $REC_CLEANUP_DB" >/dev/null 2>&1 || true
+    if [ "$REC_SANDBOX_OWNED" = "1" ]; then
+      # shellcheck disable=SC2086
+      $REC_PSQL -d postgres -c "drop database if exists $REC_CLEANUP_DB" >/dev/null 2>&1 || true
+    else
+      printf '  cleanup: sandbox ownership was never proven; no database was dropped\n'
+    fi
   fi
   if [ -n "${SANDBOX_DIR:-}" ]; then
-    rec_stop_cluster "$SANDBOX_DIR/data"
-    rec_remove_path "$SANDBOX_DIR" || leftovers="$leftovers $SANDBOX_DIR"
+    if [ "$REC_SANDBOX_CLAIMED" = "1" ] && [ -f "$SANDBOX_DIR/$REC_SANDBOX_MARKER" ]; then
+      rec_stop_cluster "$SANDBOX_DIR/data"
+      rec_remove_path "$SANDBOX_DIR" || leftovers="$leftovers $SANDBOX_DIR"
+    elif [ -e "$SANDBOX_DIR" ]; then
+      printf '  cleanup: %s was not claimed by this run; left untouched\n' "$SANDBOX_DIR"
+    fi
   fi
   if [ -n "${GNUPGHOME:-}" ]; then
     gpgconf --kill gpg-agent >/dev/null 2>&1 || true
@@ -244,10 +376,30 @@ rec_secure_cleanup() {
   return 0
 }
 
+# ------------------------------------------------------------ final verdict ---
+# PASS is printed by the exit handler, after cleanup, and only when cleanup
+# succeeded: a run that leaves production rows in a plaintext data directory has
+# not passed, however many checks it got through.
+REC_PASS_PENDING=0
+REC_PASS_LABEL=""
+rec_pass_when_clean() {
+  REC_PASS_PENDING=1
+  REC_PASS_LABEL="${1:-}"
+  printf '\n  every check passed; the verdict is printed after cleanup\n'
+}
+
 rec_on_exit() {
-  local rc=$?
+  local rc=$? crc=0
   trap - EXIT
-  rec_secure_cleanup || rc=$(( rc == 0 ? 9 : rc ))
+  rec_secure_cleanup || crc=$?
+  [ "$crc" = "0" ] || rc=$(( rc == 0 ? 9 : rc ))
+  if [ "$REC_PASS_PENDING" = "1" ]; then
+    if [ "$rc" = "0" ]; then
+      printf '\n[RESULT] PASS  %s\n' "$REC_PASS_LABEL"
+    else
+      printf '\n[RESULT] FAIL  every check passed, but cleanup did not complete (exit %s)\n' "$rc" >&2
+    fi
+  fi
   exit "$rc"
 }
 

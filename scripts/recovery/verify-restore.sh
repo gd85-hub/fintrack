@@ -20,6 +20,8 @@ set -euo pipefail
 F1A="$1"; WORK="$2"; DEST="$3"
 # shellcheck source=lib.sh
 . "$F1A/lib.sh"
+# shellcheck source=auth-trigger.sh
+. "$F1A/auth-trigger.sh"
 
 B="${PG_BIN:?set PG_BIN to the PostgreSQL 17 bin directory}"
 SB="${SANDBOX_DIR:?set SANDBOX_DIR to the throwaway cluster directory}"
@@ -27,10 +29,11 @@ PORT="${SANDBOX_PORT:-55433}"
 DB="${REC_SANDBOX_DB:-fintrack_restore}"
 export PATH="$B:$PATH"
 export GNUPGHOME="${GNUPG_RUN:?set GNUPG_RUN to a SHORT path for the throwaway GnuPG home}"  # a long path exceeds the agent socket limit
-rec_require_tools psql pg_dump pg_dumpall initdb pg_ctl gpg sha256sum
+rec_require_tools psql pg_dump pg_dumpall initdb pg_ctl pg_isready gpg sha256sum
 rec_gnupg_home_init
 
 PSQL=("$B/psql" -h 127.0.0.1 -p "$PORT" -U postgres -X -q)
+PSQLT=("${PSQL[@]}" -At)
 REC_PSQL="$B/psql -h 127.0.0.1 -p $PORT -U postgres -X -q"
 mkdir -p "$WORK" "$DEST" "$WORK/diffs"
 
@@ -45,12 +48,17 @@ rec_cleanup_register_path "$WORK/orphans.txt"
 rec_cleanup_register_path "$WORK/tamper.gpg"
 rec_cleanup_register_path "$WORK/restore.log"
 rec_cleanup_register_path "$WORK/inventory_sandbox.log"
+rec_cleanup_register_path "$WORK/sql_gate_findings.txt"
+rec_cleanup_register_path "$WORK/sql_gate_lines.txt"
 rec_cleanup_init
 
 # ----------------------------------------------------------------- phase 0 ---
 rec_step "PHASE 0  isolated sandbox cluster"
-rec_stop_cluster "$SB/data"
-rm -rf "$SB"; mkdir -p "$SB"
+# Claim the directory and the port before anything is created or destroyed: an
+# unmarked directory is not ours to delete, and a port that already answers
+# belongs to another cluster.
+rec_sandbox_claim "$SB" "$F1A" "$WORK" "$DEST" "${REC_ARTIFACT:-}"
+rec_assert_port_free "$PORT"
 rec_run "initdb" "$B/initdb" -D "$SB/data" -U postgres -A trust --encoding=UTF8 \
   --locale=C --locale-provider=icu --icu-locale=en-US > "$WORK/initdb.log" 2>&1
 cat >> "$SB/data/postgresql.conf" <<CONF
@@ -71,6 +79,9 @@ for _ in $(seq 1 60); do
 done
 SB_WHERE="$(rec_capture "sandbox readiness" "${PSQL[@]}" -At -d postgres -c "select current_setting('listen_addresses') || ':' || current_setting('port')")"
 rec_assert_eq "sandbox must listen on loopback only" "127.0.0.1:$PORT" "$SB_WHERE"
+# Ownership before any destructive statement: from here on, every statement and
+# the cleanup's DROP DATABASE are known to address this cluster and no other.
+rec_sandbox_assert_owned "$SB" "${PSQL[@]}" -d postgres
 rec_note "cluster up on $SB_WHERE, fsync off, no archiving, no preload libraries"
 
 # ----------------------------------------------------------------- phase 1 ---
@@ -156,16 +167,27 @@ rec_note "all ${#REC_EXPECTED_PARTS[@]} declared parts present, stream terminate
 # The gate runs before a single statement is executed, and the sandbox database
 # does not exist yet, so a refusal here cannot have executed anything.
 set +e
-rec_gpg_decrypt_to "$ART" - "$WORK/gpg_gate.log" | rec_sql_gate "$WORK/sql_gate_findings.txt"
+rec_gpg_decrypt_to "$ART" - "$WORK/gpg_gate.log" \
+  | rec_sql_gate "$WORK/sql_gate_findings.txt" "$WORK/sql_gate_lines.txt"
 C=("${PIPESTATUS[@]}")
 set -e
 [ "${C[0]}" = "0" ] || rec_die "decryption failed during the SQL gate"
-if [ "${C[1]}" != "0" ]; then
-  echo "  statements that must never run in the sandbox:" >&2
-  sed 's/^/    /' "$WORK/sql_gate_findings.txt" >&2
-  rec_die "unsafe SQL found in the artifact; nothing was executed"
-fi
-rec_note "SQL gate: no statement reaches outside the sandbox (COPY data blocks excluded from the scan)"
+case "${C[1]}" in
+  0) : ;;
+  1) echo "  statements that must never run in the sandbox:" >&2
+     sed 's/^/    /' "$WORK/sql_gate_findings.txt" >&2
+     rec_die "unsafe SQL found in the artifact; nothing was executed" ;;
+  *) sed 's/^/    /' "$WORK/sql_gate_findings.txt" >&2
+     rec_die "the SQL gate could not run to completion (exit ${C[1]}): it proved nothing, so nothing was executed" ;;
+esac
+# A scan that silently read nothing would also report no findings. The gate must
+# have seen exactly the stream the landmark census counted.
+GATE_LINES="$(cat "$WORK/sql_gate_lines.txt" 2>/dev/null || true)"
+CENSUS_LINES="$(sed -n '1s/.*lines=\([0-9][0-9]*\).*/\1/p' "$WORK/landmarks.txt")"
+[ -n "$GATE_LINES" ] || rec_die "the SQL gate recorded no line count: its coverage cannot be proven"
+rec_assert_eq "lines the SQL gate scanned" "$CENSUS_LINES" "$GATE_LINES"
+rec_note "SQL gate: $GATE_LINES lines scanned, no statement reaches outside the sandbox"
+rec_note "(COPY data blocks excluded; defence in depth on a trusted artifact, not a SQL security boundary)"
 
 rec_step "PHASE 2c tamper detection"
 cp "$ART" "$WORK/tamper.gpg"
@@ -238,6 +260,15 @@ bash "$F1A/compare.sh" "$F1A" "$WORK" || VERDICT=$?
 grep "^VERDICT" "$WORK/comparison.txt" || true
 [ "$VERDICT" = "0" ] || rec_die "the comparison did not pass (see $WORK/comparison.txt)"
 
+# ---------------------------------------------------------------- phase 4b ---
+# The documented remedy is part of the recovery procedure, so the verdict
+# depends on it: the trigger is recreated from the artifact's own statement and
+# proven to seed categories for a new account. It runs after the comparison,
+# because the synthetic account would change the row counts it compares.
+rec_step "PHASE 4b auth trigger remedy and functional proof"
+rec_auth_trigger_verify "$F1A" "$WORK" "$ART" "$DB" "r"
+rec_assert_eq "the auth trigger remedy must have been verified" "1" "$REC_TRIGGER_VERIFIED"
+
 # ----------------------------------------------------------------- phase 5 ---
 rec_step "PHASE 5  manifest"
 PARTS_LINE="$(sed -n '1p' "$WORK/landmarks.txt")"
@@ -281,17 +312,28 @@ Contents (${PARTS_LINE})
   part history  supabase_migrations, ${HISTORY_NOTE}
 
 Safeguards exercised by this run
-  - Unsafe-SQL gate: the decrypted stream was scanned before any statement ran, and
-    nothing that could reach outside the sandbox was present. COPY data blocks are
-    excluded from the scan, so row text cannot trip it and cannot hide in it either.
+  - Sandbox ownership: the sandbox directory was claimed by marker, the port was proven
+    free before initdb, and the cluster's own data_directory was matched against the
+    sandbox path before a single destructive statement ran. Cleanup is gated on the
+    same two facts, so an unrelated cluster can be neither dropped nor deleted.
+  - Unsafe-SQL gate: the decrypted stream was scanned before any statement ran, the
+    number of lines scanned matched the landmark census, and nothing that could reach
+    outside the sandbox was present. COPY data blocks are excluded, so row text cannot
+    trip it. This is defence in depth on an artifact this tooling produced and
+    integrity-checked; it is a line scanner, not a SQL security boundary, and a scan
+    that cannot complete stops the run instead of reporting a clean result.
   - Restore errors: every distinct error matched a declared expectation in
     expected-restore-errors.txt. An undeclared error stops the run.
   - Platform rows: auth and storage per-table row counts were compared against the
     same snapshot, not inferred from the public schema.
   - Migration history: captured in its own pass and compared after restore, including
     the case where no history exists.
+  - Auth trigger: recreated from the artifact's own statement, compared against
+    pg_get_triggerdef, and proven functional with a synthetic account that seeded a
+    full personal category set and was then removed. The verdict requires this.
   - Cleanup: the sandbox cluster, the GnuPG home and the sensitive temporary files are
-    removed on success, failure and interruption.
+    removed on success, failure and interruption, and PASS is printed only after that
+    cleanup has succeeded.
 
 Recovery procedure
   1. gpg --decrypt $(basename "${ART}") | psql -d <empty database>
@@ -300,7 +342,7 @@ Recovery procedure
      platform roles and schemas the hosted service owns: see bootstrap.sql.
   3. Feed the stream in file order; the parts are already in dependency order.
   4. Recreate the auth trigger afterwards, which the restore cannot create because the
-     auth part precedes the public function it calls:
+     auth part precedes the public function it calls. This run replayed and verified it:
        create trigger on_auth_user_created_seed_categories after insert on auth.users
          for each row execute function public.seed_user_categories();
   5. Re-run supabase migration repair if the history part records an absent history.
@@ -329,7 +371,9 @@ Limitations
     applied; this one does not carry over.
 
 Verification result  : ${SUMMARY}
+Auth trigger         : recreated from the artifact and functionally verified
 MANIFEST
 rec_note "manifest written: MANIFEST_${STAMP}.txt"
 
-printf '\n[RESULT] PASS\n'
+# Not printed here: the verdict is the exit handler's, after cleanup.
+rec_pass_when_clean "restore verified, auth trigger verified, sandbox removed"
