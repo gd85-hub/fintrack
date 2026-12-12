@@ -1,0 +1,17 @@
+# Declared, platform-managed restore errors. One POSIX extended regular
+# expression per line; blank lines and # comments are ignored.
+#
+# A distinct restore error that matches none of these stops the verification.
+# This file is the whole allowlist: widening it is a deliberate, reviewable act,
+# not something a run can do to itself.
+#
+# Verified against the production recovery point on 2026-12-11 (SEARCH-02F.1A):
+#   1. supabase_vault is a platform extension, unavailable outside the hosted
+#      project. It carries no application data.
+#   2. the realtime publication is platform state, not application schema.
+#   3. the auth trigger calls a public function that does not exist yet when the
+#      auth part is restored. This is the ordering the corrected procedure
+#      replays afterwards; see README "Restore order".
+^extension "supabase_vault" is not available$
+^publication "supabase_realtime" does not exist$
+^function public\.seed_user_categories\(\) does not exist$

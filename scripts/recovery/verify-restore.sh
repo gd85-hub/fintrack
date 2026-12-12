@@ -1,213 +1,335 @@
 #!/usr/bin/env bash
-# SEARCH-02F.1A end to end: capture -> verify encryption/decryption/integrity
-# -> restore into the isolated sandbox -> compare -> document -> clean up.
-set -uo pipefail
+# End to end: provision the isolated sandbox -> capture (or reuse an artifact)
+# -> verify encryption, decryption and integrity -> gate the SQL before any of
+# it executes -> restore -> classify every restore error -> compare against the
+# source snapshot -> document -> clean up.
+#
+# Fail closed throughout: an unexpected restore error, a failed verification
+# command or an unsafe statement stops the run, and the sandbox, the GnuPG home
+# and the sensitive temporary files are removed on success, failure and
+# interruption alike.
+#
+#   bash verify-restore.sh <recovery-dir> <work-dir> <artifact-dir>
+#
+# Optional:
+#   REC_ARTIFACT           verify an existing artifact instead of capturing
+#   REC_EXPECT_PLAIN_SHA   require this plaintext digest (with REC_ARTIFACT)
+#   REC_SELFTEST=1         synthetic source: skip pgenv, allow a passphrase file
+set -euo pipefail
 
 F1A="$1"; WORK="$2"; DEST="$3"
+# shellcheck source=lib.sh
+. "$F1A/lib.sh"
+
 B="${PG_BIN:?set PG_BIN to the PostgreSQL 17 bin directory}"
 SB="${SANDBOX_DIR:?set SANDBOX_DIR to the throwaway cluster directory}"
-DB="fintrack_restore"
+PORT="${SANDBOX_PORT:-55433}"
+DB="${REC_SANDBOX_DB:-fintrack_restore}"
 export PATH="$B:$PATH"
 export GNUPGHOME="${GNUPG_RUN:?set GNUPG_RUN to a SHORT path for the throwaway GnuPG home}"  # a long path exceeds the agent socket limit
+rec_require_tools psql pg_dump pg_dumpall initdb pg_ctl gpg sha256sum
+rec_gnupg_home_init
 
-for _tool in psql pg_dump pg_dumpall gpg sha256sum; do
-  command -v "$_tool" >/dev/null || { echo "missing tool on PATH: $_tool" >&2; exit 2; }
+PSQL=("$B/psql" -h 127.0.0.1 -p "$PORT" -U postgres -X -q)
+REC_PSQL="$B/psql -h 127.0.0.1 -p $PORT -U postgres -X -q"
+mkdir -p "$WORK" "$DEST" "$WORK/diffs"
+
+# Everything below holds source rows, money aggregates or a copy of the
+# ciphertext. None of it survives the run, whatever the outcome.
+rec_cleanup_register_db "$DB"
+rec_cleanup_register_path "$WORK/inv_prod"
+rec_cleanup_register_path "$WORK/inv_sandbox"
+rec_cleanup_register_path "$WORK/diffs"
+rec_cleanup_register_path "$WORK/orphans.sql"
+rec_cleanup_register_path "$WORK/orphans.txt"
+rec_cleanup_register_path "$WORK/tamper.gpg"
+rec_cleanup_register_path "$WORK/restore.log"
+rec_cleanup_register_path "$WORK/inventory_sandbox.log"
+rec_cleanup_init
+
+# ----------------------------------------------------------------- phase 0 ---
+rec_step "PHASE 0  isolated sandbox cluster"
+rec_stop_cluster "$SB/data"
+rm -rf "$SB"; mkdir -p "$SB"
+rec_run "initdb" "$B/initdb" -D "$SB/data" -U postgres -A trust --encoding=UTF8 \
+  --locale=C --locale-provider=icu --icu-locale=en-US > "$WORK/initdb.log" 2>&1
+cat >> "$SB/data/postgresql.conf" <<CONF
+
+listen_addresses = '127.0.0.1'
+port = $PORT
+fsync = off
+full_page_writes = off
+synchronous_commit = off
+log_min_messages = warning
+lc_messages = 'C'
+timezone = 'UTC'
+CONF
+"$B/pg_ctl" -D "$SB/data" -l "$SB/server.log" start > "$WORK/pgctl.log" 2>&1 &
+for _ in $(seq 1 60); do
+  "${PSQL[@]}" -At -d postgres -c "select 1" >/dev/null 2>&1 && break
+  sleep 1
 done
-PSQL="$B/psql -h 127.0.0.1 -p "${SANDBOX_PORT:-55433}" -U postgres -X -q"
-
-step() { printf '\n=== %s ===\n' "$1"; }
-die()  { printf '\n[BLOCKED] %s\n' "$1" >&2; exit 1; }
+SB_WHERE="$(rec_capture "sandbox readiness" "${PSQL[@]}" -At -d postgres -c "select current_setting('listen_addresses') || ':' || current_setting('port')")"
+rec_assert_eq "sandbox must listen on loopback only" "127.0.0.1:$PORT" "$SB_WHERE"
+rec_note "cluster up on $SB_WHERE, fsync off, no archiving, no preload libraries"
 
 # ----------------------------------------------------------------- phase 1 ---
-step "PHASE 1  capture from production (read-only, single snapshot)"
-bash "$F1A/pgenv.sh" bash "$F1A/capture.sh" "$F1A" "$WORK" "$DEST" || die "capture failed"
-STAMP="$(cat "$WORK/stamp.txt")"; SNAPSHOT="$(cat "$WORK/snapshot_id.txt")"
-ART="$(cat "$WORK/artifact.txt")"
+if [ -n "${REC_ARTIFACT:-}" ]; then
+  rec_step "PHASE 1  reuse an existing recovery point (source not contacted)"
+  ART="$REC_ARTIFACT"
+  [ -f "$ART" ] || rec_die "artifact not found: $ART"
+  rec_assert_nonempty_file "source inventory from the capture" "$WORK/inv_prod/32_migration_history.txt"
+  STAMP="$(cat "$WORK/stamp.txt" 2>/dev/null || basename "$ART" | sed -E 's/^fintrack_//; s/\.sql\.gpg$//')"
+  SNAPSHOT="$(cat "$WORK/snapshot_id.txt" 2>/dev/null || echo "(from the recorded capture)")"
+  HISTORY_STATE="$(cat "$WORK/inv_prod/32_migration_history.txt")"
+else
+  rec_step "PHASE 1  capture from the source (read-only, single snapshot)"
+  if [ "${REC_SELFTEST:-0}" = "1" ]; then
+    rec_run "capture" bash "$F1A/capture.sh" "$F1A" "$WORK" "$DEST"
+  else
+    rec_run "capture" bash "$F1A/pgenv.sh" bash "$F1A/capture.sh" "$F1A" "$WORK" "$DEST"
+  fi
+  STAMP="$(cat "$WORK/stamp.txt")"
+  SNAPSHOT="$(cat "$WORK/snapshot_id.txt")"
+  ART="$(cat "$WORK/artifact.txt")"
+  HISTORY_STATE="$(cat "$WORK/history_state.txt")"
+fi
 BYTES="$(stat -c %s "$ART")"
 CIPHER_SHA="$(sha256sum "$ART" | awk '{print $1}')"
-echo "artifact : $(basename "$ART")  ${BYTES} bytes"
-echo "sha256   : $CIPHER_SHA  (ciphertext)"
+rec_note "artifact : $(basename "$ART")  ${BYTES} bytes"
+rec_note "sha256   : $CIPHER_SHA  (ciphertext)"
+rec_note "history  : $HISTORY_STATE"
 
 # ----------------------------------------------------------------- phase 2 ---
-step "PHASE 2  encryption, decryption and integrity"
-gpg --quiet --decrypt "$ART" 2> "$WORK/gpg_decrypt.log" | sha256sum > "$WORK/plain.sha256"
-C=("${PIPESTATUS[@]}"); echo "  decrypt exit=${C[0]} sha256 exit=${C[1]}"
-[ "${C[0]}" = "0" ] && [ "${C[1]}" = "0" ] || { sed -n '1,10p' "$WORK/gpg_decrypt.log" >&2; die "decryption failed"; }
+rec_step "PHASE 2  encryption, decryption and integrity"
+set +e
+rec_gpg_decrypt_to "$ART" - "$WORK/gpg_decrypt.log" | sha256sum > "$WORK/plain.sha256"
+C=("${PIPESTATUS[@]}")
+set -e
+rec_note "decrypt exit=${C[0]} sha256 exit=${C[1]}"
+if [ "${C[0]}" != "0" ] || [ "${C[1]}" != "0" ]; then
+  sed -n '1,10p' "$WORK/gpg_decrypt.log" >&2; rec_die "decryption failed"
+fi
 PLAIN_SHA="$(awk '{print $1}' "$WORK/plain.sha256")"
-echo "  sha256   : $PLAIN_SHA  (plaintext, verified through full decryption)"
-grep -qi "not integrity protected" "$WORK/gpg_decrypt.log" && die "message is not integrity protected"
-grep -qiE "bad (mdc|session|passphrase)|decryption failed" "$WORK/gpg_decrypt.log" && die "gpg reported a problem while decrypting"
+rec_note "sha256   : $PLAIN_SHA  (plaintext, verified through full decryption)"
+rec_gpg_assert_clean_log "$WORK/gpg_decrypt.log"
+if [ -n "${REC_EXPECT_PLAIN_SHA:-}" ]; then
+  rec_assert_eq "plaintext digest against the recorded recovery point" "$REC_EXPECT_PLAIN_SHA" "$PLAIN_SHA"
+  rec_note "digest matches the recorded capture: the same verified bytes"
+fi
 
-gpg --list-packets "$ART" > "$WORK/packets.txt" 2>&1
+rec_run "gpg --list-packets" rec_gpg_list_packets "$ART" "$WORK/packets.txt"
 grep -iE "symkey|cipher|aead|mdc|encrypted data|compressed" "$WORK/packets.txt" | sed 's/^/  /' | head -6
-grep -qiE "cipher 9|AES256|aes256" "$WORK/packets.txt" || die "artifact is not AES-256"
-grep -qiE "encrypted data packet|mdc_method|aead" "$WORK/packets.txt" || die "no integrity-protected packet found"
+grep -qiE "cipher 9|AES256|aes256" "$WORK/packets.txt" || rec_die "artifact is not AES-256"
+grep -qiE "encrypted data packet|mdc_method|aead" "$WORK/packets.txt" || rec_die "no integrity-protected packet found"
 
-step "PHASE 2b content landmarks and outbound-capability scan"
-gpg --quiet --decrypt "$ART" 2>/dev/null | awk '
-  /^-- @@FINTRACK-PART /      { parts++ }
-  /^-- @@FINTRACK-END /        { ended++ }
-  /CREATE TABLE IF NOT EXISTS "public"\."expenses"/   { exp_ddl++ }
+rec_step "PHASE 2b parts, landmarks and the unsafe-SQL gate"
+set +e
+rec_gpg_decrypt_to "$ART" - "$WORK/gpg_scan.log" | awk -v partfile="$WORK/parts.txt" '
+  /^-- @@FINTRACK-PART / { parts++; print $3 > partfile }
+  /^-- @@FINTRACK-END /  { ended++ }
+  /^-- @@FINTRACK-HISTORY-ABSENT/ { hist_absent++ }
+  /CREATE SCHEMA .*supabase_migrations|COPY "supabase_migrations"/ { hist_present++ }
+  /CREATE TABLE IF NOT EXISTS "public"\."expenses"/ { exp_ddl++ }
   /^COPY "public"\."expenses"/ { exp_copy++ }
-  /CREATE POLICY/              { policies++ }
-  /CREATE TABLE IF NOT EXISTS "auth"\."users"/        { auth_ddl++ }
-  /^COPY "auth"\."users"/      { auth_copy++ }
-  /CREATE ROLE/                { roles++ }
-  /TO PROGRAM|FROM PROGRAM/    { o_program++ }
-  /pg_read_file|pg_write_file|pg_read_binary_file|pg_ls_dir/ { o_file++ }
-  /lo_import|lo_export/        { o_lo++ }
-  /CREATE SERVER|USER MAPPING|FOREIGN TABLE|postgres_fdw|dblink/ { o_fdw++ }
-  /plpython3u|plperlu/         { o_lang++ }
-  /pg_net|net\.http|http_post|supabase_functions|cron\.schedule/ { o_http++ }
-  /CREATE EVENT TRIGGER/       { o_evt++ }
-  /COLLATE/                    { collate++ }
+  /CREATE POLICY/ { policies++ }
+  /CREATE TABLE IF NOT EXISTS "auth"\."users"/ { auth_ddl++ }
+  /^COPY "auth"\."users"/ { auth_copy++ }
+  /CREATE ROLE/ { roles++ }
   { lines++ }
   END {
-    printf "  parts=%d end_marker=%d lines=%d roles_stmts=%d\n", parts, ended, lines, roles
-    printf "  expenses_ddl=%d expenses_copy=%d policies=%d auth_users_ddl=%d auth_users_copy=%d\n", exp_ddl, exp_copy, policies, auth_ddl, auth_copy
-    printf "  OUTBOUND to_program=%d file_io=%d large_object=%d fdw_dblink=%d untrusted_lang=%d http_webhook_cron=%d event_trigger=%d explicit_collate=%d\n", o_program, o_file, o_lo, o_fdw, o_lang, o_http, o_evt, collate
+    printf "parts=%d end_marker=%d lines=%d roles_stmts=%d\n", parts, ended, lines, roles
+    printf "expenses_ddl=%d expenses_copy=%d policies=%d auth_users_ddl=%d auth_users_copy=%d\n", exp_ddl, exp_copy, policies, auth_ddl, auth_copy
+    printf "history_absent_marker=%d history_objects=%d\n", hist_absent, hist_present
   }' > "$WORK/landmarks.txt"
-cat "$WORK/landmarks.txt"
-grep -q "parts=5 end_marker=1" "$WORK/landmarks.txt" || die "artifact does not contain all five parts"
-OUTBOUND="$(sed -n 's/.*OUTBOUND //p' "$WORK/landmarks.txt")"
-echo "$OUTBOUND" | tr ' ' '\n' | awk -F= '$1!="explicit_collate" && $2+0>0 {print "  !! "$0}' > "$WORK/outbound_hits.txt"
-if [ -s "$WORK/outbound_hits.txt" ]; then cat "$WORK/outbound_hits.txt"; echo "  (reviewed below before restore)"; fi
+C=("${PIPESTATUS[@]}")
+set -e
+[ "${C[0]}" = "0" ] && [ "${C[1]}" = "0" ] || rec_die "landmark scan failed (decrypt=${C[0]} awk=${C[1]})"
+sed 's/^/  /' "$WORK/landmarks.txt"
 
-step "PHASE 2c tamper detection"
+WANT_PARTS="$(printf '%s\n' "${REC_EXPECTED_PARTS[@]}" | sort | tr '\n' ' ')"
+GOT_PARTS="$(sort "$WORK/parts.txt" | tr '\n' ' ')"
+rec_assert_eq "artifact parts" "$WANT_PARTS" "$GOT_PARTS"
+grep -q "end_marker=1" "$WORK/landmarks.txt" || rec_die "artifact has no end marker: the stream was truncated"
+rec_note "all ${#REC_EXPECTED_PARTS[@]} declared parts present, stream terminated"
+
+# The gate runs before a single statement is executed, and the sandbox database
+# does not exist yet, so a refusal here cannot have executed anything.
+set +e
+rec_gpg_decrypt_to "$ART" - "$WORK/gpg_gate.log" | rec_sql_gate "$WORK/sql_gate_findings.txt"
+C=("${PIPESTATUS[@]}")
+set -e
+[ "${C[0]}" = "0" ] || rec_die "decryption failed during the SQL gate"
+if [ "${C[1]}" != "0" ]; then
+  echo "  statements that must never run in the sandbox:" >&2
+  sed 's/^/    /' "$WORK/sql_gate_findings.txt" >&2
+  rec_die "unsafe SQL found in the artifact; nothing was executed"
+fi
+rec_note "SQL gate: no statement reaches outside the sandbox (COPY data blocks excluded from the scan)"
+
+rec_step "PHASE 2c tamper detection"
 cp "$ART" "$WORK/tamper.gpg"
 OFF=$(( BYTES / 2 ))
 ORIG="$(dd if="$WORK/tamper.gpg" bs=1 skip="$OFF" count=1 2>/dev/null | od -An -tu1 | tr -d ' \n')"
 NEW=$(( (ORIG + 1) % 256 ))
 printf "$(printf '\\%03o' "$NEW")" | dd of="$WORK/tamper.gpg" bs=1 seek="$OFF" count=1 conv=notrunc 2>/dev/null
-if gpg --quiet --decrypt "$WORK/tamper.gpg" > /dev/null 2> "$WORK/tamper.err"; then
-  rm -f "$WORK/tamper.gpg"; die "a tampered artifact decrypted without error"
+if rec_gpg_decrypt_to "$WORK/tamper.gpg" - "$WORK/tamper.err" > /dev/null 2>&1; then
+  rec_die "a tampered artifact decrypted without error"
 fi
-echo "  tampered copy rejected: $(grep -iE 'mdc|checksum|decrypt|integrity|invalid|CRC' "$WORK/tamper.err" | head -2 | tr '\n' ' ')"
+rec_note "tampered copy rejected: $(grep -iE 'mdc|checksum|decrypt|integrity|invalid|CRC' "$WORK/tamper.err" | head -2 | tr '\n' ' ')"
 rm -f "$WORK/tamper.gpg"
 
 # ----------------------------------------------------------------- phase 3 ---
-step "PHASE 3  restore into the isolated sandbox"
-$PSQL -d postgres -c "drop database if exists $DB" >/dev/null 2>&1
-$PSQL -d postgres -c "create database $DB encoding 'UTF8' locale_provider icu icu_locale 'en-US' template template0" >/dev/null || die "cannot create sandbox database"
-$PSQL -d "$DB" -v ON_ERROR_STOP=1 -f "$F1A/bootstrap.sql" > "$WORK/restore_bootstrap.log" 2>&1 || {
-  sed -n '1,20p' "$WORK/restore_bootstrap.log" >&2; die "sandbox bootstrap failed"; }
-echo "  bootstrap applied (platform roles, schemas and contrib extensions)"
+rec_step "PHASE 3  restore into the sandbox"
+"${PSQL[@]}" -d postgres -c "drop database if exists $DB" >/dev/null 2>&1 || true
+rec_run "create sandbox database" "${PSQL[@]}" -d postgres \
+  -c "create database $DB encoding 'UTF8' locale_provider icu icu_locale 'en-US' template template0" >/dev/null
+rec_run "sandbox bootstrap" "${PSQL[@]}" -d "$DB" -v ON_ERROR_STOP=1 -f "$F1A/bootstrap.sql" \
+  > "$WORK/restore_bootstrap.log" 2>&1
+rec_note "bootstrap applied (platform roles, schemas and contrib extensions)"
 
-gpg --quiet --decrypt "$ART" 2>/dev/null | $PSQL -d "$DB" -v ON_ERROR_STOP=0 > "$WORK/restore.log" 2>&1
-C=("${PIPESTATUS[@]}"); echo "  decrypt exit=${C[0]} psql exit=${C[1]}"
-[ "${C[0]}" = "0" ] || die "decryption failed during restore"
-grep -oE "ERROR:  .*" "$WORK/restore.log" | sed -E 's/^ERROR:  //' | sort | uniq -c | sort -rn > "$WORK/restore_errors.txt"
-TOTAL_ERR="$(grep -c "ERROR:" "$WORK/restore.log")"
-echo "  statement errors: ${TOTAL_ERR:-0} (distinct classes below)"
-sed 's/^/    /' "$WORK/restore_errors.txt" | head -25
+set +e
+rec_gpg_decrypt_to "$ART" - "$WORK/gpg_restore.log" \
+  | "${PSQL[@]}" -d "$DB" -v ON_ERROR_STOP=0 > "$WORK/restore.log" 2>&1
+C=("${PIPESTATUS[@]}")
+set -e
+rec_note "decrypt exit=${C[0]} psql exit=${C[1]}"
+[ "${C[0]}" = "0" ] || rec_die "decryption failed during restore"
+[ "${C[1]}" = "0" ] || rec_die "psql could not run the restore (exit ${C[1]})"
+
+# Every distinct error must match a declared expectation. This is the check that
+# makes an unexpected failure unable to reach PASS.
+if rec_classify_restore_errors "$WORK/restore.log" "$F1A/expected-restore-errors.txt" \
+     "$WORK/restore_errors_classified.txt" "$WORK/restore_errors_unexpected.txt"; then
+  rec_note "restore errors, all declared and platform-managed:"
+  sed 's/^/    /' "$WORK/restore_errors_classified.txt"
+else
+  echo "  undeclared restore errors:" >&2
+  sed 's/^/    /' "$WORK/restore_errors_unexpected.txt" >&2
+  echo "  (declared expectations live in expected-restore-errors.txt)" >&2
+  rec_die "the restore produced errors that are not declared as expected"
+fi
+
+rec_step "PHASE 3b migration history"
+SANDBOX_HISTORY="$(rec_capture "sandbox migration-history probe" "${PSQL[@]}" -At -d "$DB" -c "select 'schema=' || case when to_regclass('supabase_migrations.schema_migrations') is null then 'absent' else 'present' end || '|versions=' || case when to_regclass('supabase_migrations.schema_migrations') is null then '' else coalesce((xpath('/row/c/text()', query_to_xml('select coalesce(string_agg(version, '','' order by version), '''') as c from supabase_migrations.schema_migrations', false, true, '')))[1]::text, '') end")"
+rec_note "source  : $HISTORY_STATE"
+rec_note "restored: $SANDBOX_HISTORY"
+case "$HISTORY_STATE" in
+  schema=absent*)
+    grep -q "history_absent_marker=1" "$WORK/landmarks.txt" \
+      || rec_die "the source had no migration history, but the artifact does not record that fact"
+    rec_assert_eq "restored migration history" "$HISTORY_STATE" "$SANDBOX_HISTORY"
+    rec_note "absence captured explicitly and reproduced: supabase migration repair must be"
+    rec_note "re-run against a restored database before db push is usable"
+    ;;
+  schema=present*)
+    grep -q "history_objects=[1-9]" "$WORK/landmarks.txt" \
+      || rec_die "the source had a migration history, but the artifact carries no supabase_migrations objects"
+    rec_assert_eq "restored migration history" "$HISTORY_STATE" "$SANDBOX_HISTORY"
+    rec_note "migration history restored with the same versions as the source"
+    ;;
+  *) rec_die "unrecognised captured migration-history state: '$HISTORY_STATE'" ;;
+esac
 
 # ----------------------------------------------------------------- phase 4 ---
-step "PHASE 4  compare restored sandbox against the production snapshot"
-bash "$F1A/compare.sh" "$F1A" "$WORK"
-VERDICT=$?
+rec_step "PHASE 4  compare the restored sandbox against the source snapshot"
+VERDICT=0
+bash "$F1A/compare.sh" "$F1A" "$WORK" || VERDICT=$?
 grep "^VERDICT" "$WORK/comparison.txt" || true
+[ "$VERDICT" = "0" ] || rec_die "the comparison did not pass (see $WORK/comparison.txt)"
 
 # ----------------------------------------------------------------- phase 5 ---
-step "PHASE 5  manifest"
+rec_step "PHASE 5  manifest"
 PARTS_LINE="$(sed -n '1p' "$WORK/landmarks.txt")"
 SUMMARY="$(awk -F'|' '{print $1}' "$WORK/comparison.txt" | sort | uniq -c | tr '\n' ' ')"
+HISTORY_NOTE="captured separately; ${HISTORY_STATE}"
+case "$HISTORY_STATE" in
+  schema=absent*) HISTORY_NOTE="$HISTORY_NOTE (no history exists yet: re-run supabase migration repair after a restore)" ;;
+esac
 cat > "$DEST/MANIFEST_${STAMP}.txt" <<MANIFEST
-Fintrack production recovery point
-==================================
+Fintrack recovery point
+=======================
 
 Captured (UTC)      : ${STAMP}
 Source project      : Supabase project ${SUPABASE_REF:-unknown}, region ${SUPABASE_REGION:-unknown}
-Source server       : PostgreSQL 17.6, ICU collation provider, datlocale en-US
 Consistency         : one exported snapshot ${SNAPSHOT} shared by the auth, storage,
-                      schema and data passes and by every production verification
-                      query. The roles pass uses pg_dumpall, which cannot import a
-                      snapshot; role definitions are not transactional data.
-Captured with       : PostgreSQL 17.12 (EDB Windows x64 binaries) replaying the
-                      Supabase CLI 3.0.0 dump scripts verbatim. Production access
-                      was read-only throughout.
+                      schema, data and migration-history passes and by every source
+                      verification query. The roles pass uses pg_dumpall, which cannot
+                      import a snapshot; role definitions are not transactional data.
+Captured with       : native PostgreSQL 17 binaries replaying the Supabase CLI dump
+                      scripts verbatim. Source access was read-only throughout.
+Self-test mode      : ${REC_SELFTEST:-0} (1 means synthetic data, not production)
 
 Artifact            : $(basename "${ART}")
 Size                : ${BYTES} bytes
 SHA-256 ciphertext  : ${CIPHER_SHA}
 SHA-256 plaintext   : ${PLAIN_SHA}
-Encryption          : GnuPG 2.4.9 symmetric, AES-256, S2K mode 3 with SHA-512 and
-                      65011712 iterations, MDC integrity protection, zlib compressed.
-                      Passphrase entered locally through pinentry; it is not stored
-                      in this folder, in any script, or in any log.
-Verified            : full decryption reproduces the recorded plaintext digest, and a
-                      single-byte-modified copy is rejected by GnuPG.
+Encryption          : GnuPG symmetric, AES-256, S2K mode 3 with SHA-512 and 65011712
+                      iterations, MDC integrity protection, zlib compressed. In
+                      production the passphrase is entered through pinentry only; it is
+                      not stored in this folder, in any script, or in any log.
+Verified            : full decryption reproduces the recorded plaintext digest, the
+                      OpenPGP packets show AES-256 with integrity protection, and a
+                      single-byte-modified copy is rejected.
 
-Contents (${PARTS_LINE# })
+Contents (${PARTS_LINE})
   part roles    pg_dumpall --roles-only --no-role-passwords  (no password hashes)
   part auth     auth schema DDL      (platform-managed, excluded by the default dump)
   part storage  storage schema DDL   (platform-managed, excluded by the default dump)
   part schema   application schema DDL, constraints, indexes, RLS policies, functions
   part data     all non-internal schema data, including auth and storage rows
+  part history  supabase_migrations, ${HISTORY_NOTE}
+
+Safeguards exercised by this run
+  - Unsafe-SQL gate: the decrypted stream was scanned before any statement ran, and
+    nothing that could reach outside the sandbox was present. COPY data blocks are
+    excluded from the scan, so row text cannot trip it and cannot hide in it either.
+  - Restore errors: every distinct error matched a declared expectation in
+    expected-restore-errors.txt. An undeclared error stops the run.
+  - Platform rows: auth and storage per-table row counts were compared against the
+    same snapshot, not inferred from the public schema.
+  - Migration history: captured in its own pass and compared after restore, including
+    the case where no history exists.
+  - Cleanup: the sandbox cluster, the GnuPG home and the sensitive temporary files are
+    removed on success, failure and interruption.
 
 Recovery procedure
-  1. gpg --decrypt $(basename "${ART}") > recovery.sql
-     (or pipe straight into psql to keep plaintext off disk)
-  2. Create an empty PostgreSQL 17 database with ICU locale en-US.
-  3. Create the platform roles and schemas the hosted service owns, as in
-     scripts/search-migration-verify.mjs plus the extensions/auth/storage schemas,
-     then create pgcrypto, uuid-ossp and pg_stat_statements in schema extensions.
-  4. Feed the decrypted stream to psql in file order; the five parts are already in
-     dependency order.
+  1. gpg --decrypt $(basename "${ART}") | psql -d <empty database>
+     (piping keeps the plaintext off disk)
+  2. The target must be PostgreSQL 17 with ICU locale en-US, and must already have the
+     platform roles and schemas the hosted service owns: see bootstrap.sql.
+  3. Feed the stream in file order; the parts are already in dependency order.
+  4. Recreate the auth trigger afterwards, which the restore cannot create because the
+     auth part precedes the public function it calls:
+       create trigger on_auth_user_created_seed_categories after insert on auth.users
+         for each row execute function public.seed_user_categories();
+  5. Re-run supabase migration repair if the history part records an absent history.
 
 Scope of this recovery point
   COVERED      application database recovery: schema, constraints, indexes, RLS
-               policies, functions, grants, all application rows, and the auth and
-               storage table rows.
-  NOT COVERED  full Supabase platform recovery. A logical dump cannot restore the
-               hosted project itself: Auth service configuration and secrets,
-               supabase_vault contents (encrypted with platform-held keys), Edge
-               Functions, API keys and JWT secrets, realtime/publication state,
-               platform event triggers, database settings, extensions the platform
-               installs, migration history, and point-in-time recovery. Restoring
+               policies, functions, grants, all application rows, the auth and storage
+               table rows, and the migration-history state.
+  NOT COVERED  full Supabase platform recovery: Auth service configuration and secrets,
+               supabase_vault contents, Edge Functions, API keys and JWT secrets,
+               realtime/publication state, platform event triggers, database settings,
+               platform-installed extensions, and point-in-time recovery. Restoring
                this artifact produces a working application database, not a clone of
-               the project. Storage held no objects at capture time (buckets 0,
-               objects 0), so no file backup is missing.
+               the project.
 
 Limitations
-  - Not a cluster image and not a PITR point. The project has walg_enabled true but
-    pitr_enabled false and an empty managed backup list, so no platform recovery
-    point exists alongside this one.
-  - The roles pass carries no role passwords, and reserved platform roles are
-    commented out by the CLI's own post-processing; a restore target must create them.
-  - supabase_vault is not available outside the hosted platform; the vault schema is
-    excluded from both dump passes.
-  - Local ICU minor version differs from production (collation version 153.14 here
-    against 153.121 there), and libc datcollate is C locally against en_US.UTF-8
-    there. The default collation provider and locale (ICU, en-US) do match.
-  - Residual risk: restore verification necessarily writes production rows as
-    plaintext into a local PostgreSQL data directory on a volume whose encryption at
-    rest could not be confirmed (BitLocker status needs administrator rights; the
-    non-privileged indicator reports the system volume as unprotected). The sandbox
-    directory is deleted after a passing verification, but the plaintext exists for
-    the duration of the run and may persist in free space afterwards. Only full-disk
-    encryption would close that window. The folder itself is restricted to this user
-    account and Administrators and is outside every cloud-sync root.
-  - A fresh verified recovery point is required immediately before the SEARCH-02
-    migrations are applied; this one does not carry over.
+  - Not a cluster image and not a PITR point.
+  - The roles pass carries no role passwords, and reserved platform roles are commented
+    out by the CLI's own post-processing; a restore target must create them.
+  - Residual risk: restore verification necessarily writes source rows as plaintext into
+    a local PostgreSQL data directory, on a volume whose encryption at rest could not be
+    confirmed without administrator rights. The directory is removed on every exit path,
+    but the plaintext existed for the duration of the run and may persist in free space.
+    Only full-disk encryption closes that window.
+  - A fresh verified recovery point is required immediately before migrations are
+    applied; this one does not carry over.
 
 Verification result  : ${SUMMARY}
 MANIFEST
-echo "  manifest written: MANIFEST_${STAMP}.txt"
+rec_note "manifest written: MANIFEST_${STAMP}.txt"
 
-step "PHASE 5b cleanup"
-if [ "$VERDICT" = "0" ]; then
-  $PSQL -d postgres -c "drop database if exists $DB" >/dev/null 2>&1
-  "$B/pg_ctl" -D "$SB/data" -m fast stop > "$WORK/pgctl_stop.log" 2>&1
-  rm -rf "$SB"
-  echo "  sandbox database dropped, cluster stopped, $SB removed"
-  rm -rf "$WORK/inv_prod" "$WORK/inv_sandbox" "$WORK"/diff_*.txt "$WORK"/orphans.txt
-  echo "  temporary inventory data removed"
-else
-  echo "  comparison did not pass: sandbox and diffs kept for inspection"
-fi
-gpgconf --kill gpg-agent >/dev/null 2>&1
-rm -rf "$GNUPGHOME"
-echo "  gpg-agent stopped and its passphrase cache destroyed"
-
-printf '\n[RESULT] %s\n' "$([ "$VERDICT" = "0" ] && echo PASS || echo FAIL)"
-exit "$VERDICT"
+printf '\n[RESULT] PASS\n'

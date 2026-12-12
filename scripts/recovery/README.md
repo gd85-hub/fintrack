@@ -10,6 +10,29 @@ source. Nothing here applies migrations or writes to production.
 This is **application database** recovery, not full Supabase platform recovery.
 See "Scope" below.
 
+Everything fails closed. A verification step that could not be executed is never
+treated as one that passed: an unexpected restore error, an unreachable sandbox,
+a dump pass that failed inside a pipeline, an incomplete foreign-key scan or an
+unsafe statement in the artifact all stop the run with `[BLOCKED]`, and only a
+run that reaches the end prints `PASS`. `selftest.sh` proves this on synthetic
+data, including the failure paths.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `lib.sh` | shared fail-closed primitives: assertions, the unsafe-SQL gate, restore-error classification, cleanup |
+| `dryrun-capture.sh` | regenerates the CLI's official dump scripts, one `--dry-run` call per pass |
+| `pgenv.sh` | turns a `--dry-run` script into a short-lived connection environment, without `eval` |
+| `capture.sh` | one snapshot, six dump passes, straight into GnuPG; writes the source-side inventory |
+| `inventory.sql.tmpl` | the inventory both sides run: schema, data invariants, auth/storage row counts, migration history |
+| `bootstrap.sql` | the platform roles, schemas and extensions a restore target must already have |
+| `compare.sh` | compares the restored sandbox against the source inventory |
+| `verify-restore.sh` | the orchestrator: provision, capture or reuse, verify, gate, restore, classify, compare, document |
+| `verify-trigger.sh` | verifies the corrected restore procedure, including the auth trigger remedy |
+| `expected-restore-errors.txt` | the only restore errors allowed to occur; anything else fails the run |
+| `selftest.sh`, `selftest-platform.sql`, `selftest-data.sql` | synthetic end-to-end and failure-path tests |
+
 ## Prerequisites
 
 - PostgreSQL **17** client *and* server binaries (`pg_dump`, `pg_dumpall`,
@@ -29,12 +52,17 @@ Every machine-specific path comes from the environment; nothing is hardcoded.
 | Variable | Meaning |
 | --- | --- |
 | `PG_BIN` | PostgreSQL 17 `bin` directory, POSIX-style (`/c/...` on Git Bash) |
-| `GNUPG_RUN` | Throwaway GnuPG home. **Keep it short**: the agent socket path has a ~108 character limit, which a temp-directory path exceeds |
-| `SANDBOX_DIR` | Directory for the throwaway cluster; destroyed after a passing verification |
+| `GNUPG_RUN` | Throwaway GnuPG home, created if absent. **Keep it short**: the agent socket path has a ~108 character limit, which a temp-directory path exceeds |
+| `SANDBOX_DIR` | Directory for the throwaway cluster; destroyed on every exit path |
 | `SANDBOX_PORT` | Sandbox port, default `55433` |
+| `REC_SANDBOX_DB` | Sandbox database name, default `fintrack_restore` |
 | `SUPABASE_REF` | Supabase project ref |
 | `SUPABASE_REGION` | Recorded in the manifest only |
-| `REPO_DIR` | Repository root; defaults to `git rev-parse --show-toplevel` |
+| `REPO_DIR` | Repository root; defaults to the parent of this directory |
+| `REC_ARTIFACT` | Verify an existing artifact instead of capturing a new one. The source is not contacted; the source-side inventory must already be in the work directory |
+| `REC_EXPECT_PLAIN_SHA` | With `REC_ARTIFACT`: require this plaintext digest, so a run cannot silently verify different bytes |
+| `REC_SELFTEST` | `1` only for `selftest.sh`: skips `pgenv.sh` and allows a passphrase file. Recorded in the manifest, so a synthetic run can never be mistaken for a real one |
+| `REC_SELFTEST_PASSPHRASE_FILE` | Passphrase file, honoured **only** when `REC_SELFTEST=1`. In every other mode the passphrase comes from pinentry and from nowhere else |
 
 `GNUPG_RUN` needs a `gpg-agent.conf` with a pinentry program, a timeout and
 cache TTLs. The passphrase is entered there and nowhere else.
@@ -51,6 +79,14 @@ bash scripts/recovery/verify-restore.sh scripts/recovery "$WORK" "$BACKUP_DIR"
 # 3. verify the corrected restore procedure against an existing artifact
 bash scripts/recovery/verify-trigger.sh scripts/recovery "$WORK" \
      "$BACKUP_DIR/fintrack_<stamp>.sql.gpg" "<recorded plaintext sha256>"
+
+# re-verify an existing recovery point without touching the source
+REC_ARTIFACT="$BACKUP_DIR/fintrack_<stamp>.sql.gpg" \
+REC_EXPECT_PLAIN_SHA="<recorded plaintext sha256>" \
+  bash scripts/recovery/verify-restore.sh scripts/recovery "$WORK" "$BACKUP_DIR"
+
+# exercise the tooling itself, on synthetic data only
+PG_BIN=... GNUPG_RUN=<short path> bash scripts/recovery/selftest.sh "$SCRATCH"
 ```
 
 `capture.sh` runs inside `pgenv.sh`, which obtains a short-lived connection
@@ -67,7 +103,7 @@ tables carry foreign keys to `auth.users`. That ordering means a trigger in
 
 ```
 bootstrap platform roles and schemas
-  -> roles -> auth -> storage -> schema -> data
+  -> roles -> auth -> storage -> schema -> data -> history
   -> recreate the auth.users trigger
 ```
 
@@ -82,41 +118,108 @@ accounts. `verify-trigger.sh` recreates it from the backup's own statement,
 compares the resulting definition, and proves it works with a synthetic account
 that it then deletes.
 
+## Migration history
+
+`supabase_migrations.schema_migrations` is excluded from both of the CLI's dump
+passes, so it is captured in a pass of its own, as the artifact's sixth part.
+Both states are handled, and both are verified after restore:
+
+- **Present**: the part carries the schema, the table and its rows, and the
+  restored version list must equal the captured one.
+- **Absent**, which is the current production state: the part carries an
+  explicit `-- @@FINTRACK-HISTORY-ABSENT` marker instead of silence, and the
+  restored database must likewise have no history. A restore from such an
+  artifact therefore needs `supabase migration repair --status applied` before
+  `db push` is usable, and the manifest says so.
+
+An artifact that claims one state while carrying the other fails the run, as
+does an artifact missing any of the six parts or the terminating end marker.
+
 ## What the verification asserts
 
-Byte-identical between the production snapshot and the restored sandbox: tables,
+Byte-identical between the source snapshot and the restored sandbox: tables,
 columns with types, defaults and generated expressions, constraints, indexes,
-row-level-security flags, policies, functions, relation ACLs, per-table row
-counts, per-currency money aggregates for expenses, subscriptions and receipts,
-EUR-anchor null counts, and template-category counts. Plus zero orphan rows
-across every single-column foreign key, and the absence of any outbound-capable
-extension, foreign server, untrusted language or event trigger.
+row-level-security flags, policies, functions, relation ACLs, single-column
+foreign-key names, per-table row counts, per-currency money aggregates for
+expenses, subscriptions and receipts, EUR-anchor null counts, template-category
+counts, **per-table `auth` and `storage` row counts**, and the **migration
+history state**. Plus zero orphan rows across every single-column foreign key —
+with the number of keys scanned asserted against the source's own list, so a
+scan that silently produced nothing cannot read as a clean result — and the
+absence of any outbound-capable extension, foreign server, untrusted language or
+event trigger.
 
-Differences recorded but not asserted equal: server patch version, libc
-`datcollate`, and platform-only extensions such as `supabase_vault`.
+Differences recorded but not asserted equal: server patch version, database
+`datcollate`/`datctype`, and platform-only extensions such as `supabase_vault`.
+Each is still required to be non-empty on both sides.
 
-Expected restore errors, all platform-managed: `supabase_vault is not
-available`, `publication "supabase_realtime" does not exist`, and the trigger
-statement described above. Anything else is a failure.
+## Fail-closed safeguards
+
+- **Unsafe SQL, before execution.** The decrypted stream is scanned before a
+  single statement runs and before the sandbox database exists: `COPY ... FROM
+  PROGRAM`, server-side file I/O, large-object file access, `dblink`/FDW use,
+  untrusted procedural languages, outbound or scheduler extensions, event
+  triggers, `ALTER SYSTEM`, `psql` shell escapes, and any `CREATE EXTENSION`
+  outside a short allowlist. `COPY` data blocks are excluded from the scan, so
+  row text cannot trip it; `selftest.sh` keeps a row whose text contains those
+  constructs to prove both halves of that rule.
+- **Restore errors.** Every distinct error from the restore must match a pattern
+  in `expected-restore-errors.txt`. Anything else stops the run. Error text is
+  redacted — `DETAIL:` payloads and unique-violation key values are dropped —
+  before it reaches a log or a report.
+- **Pipelines.** Each dump pass runs under `bash -o pipefail`. The CLI's own
+  `auth`, `schema` and `storage` scripts end in `| sed`, so without it a failed
+  `pg_dump` would have been recorded as a successful pass.
+- **Empty is not equal.** Every scalar probe fails if the command fails *or*
+  returns nothing, so two unreachable queries cannot compare equal.
+- **Cleanup.** The sandbox cluster is stopped (`fast`, then `immediate`, then by
+  PID from `postmaster.pid`), and the sandbox directory, the GnuPG home and every
+  sensitive temporary file — source and sandbox inventories, diffs, orphan-scan
+  output, the raw restore log, the tamper copy — are removed on success, on
+  failure and on interruption, through a trap on `EXIT`, `INT`, `TERM` and `HUP`.
+  Cleanup is idempotent and reports `[CLEANUP INCOMPLETE]` with a non-zero status
+  if anything survives.
+
+## Self-test
+
+`selftest.sh` builds a synthetic source cluster — platform stand-ins, the six
+pre-search migrations, trigger-seeded accounts, three currencies — generates
+local stand-ins for the CLI's dump scripts, and then runs the real tooling
+against it. It asserts a passing end-to-end run with and without a migration
+history, and these failure paths, none of which may print `PASS`:
+
+| Case | Must be blocked by |
+| --- | --- |
+| `COPY ... FROM PROGRAM` injected into the artifact | the SQL gate, with no restore log written at all |
+| a statement that conflicts with the restored schema | the restore-error classifier |
+| the history part removed from the artifact | the part census |
+| one `auth` row removed from the artifact | the auth row-count comparison |
+| the sandbox unreachable during comparison | `BLOCKED|fk_orphans`, never `MATCH` |
+| `SIGINT` or `SIGTERM` mid-run | a non-zero exit with the sandbox, GnuPG home and temporaries gone |
+
+It needs no production access and writes nothing outside its scratch root, which
+it destroys at the end. It is the one place a passphrase may come from a file,
+because every artifact it produces contains synthetic rows only.
 
 ## Security properties
 
-- Production access is read-only. All dump passes and every production
-  verification query share one exported `pg_export_snapshot()`, so the artifact
-  and the recorded figures describe the same instant. `pg_dumpall` cannot import
-  a snapshot; the roles pass carries no role passwords.
-- No plaintext dump reaches disk: the passes stream straight into GnuPG, and the
-  restore streams straight out of it.
+- Production access is read-only. All dump passes and every source verification
+  query share one exported `pg_export_snapshot()`, so the artifact and the
+  recorded figures describe the same instant; the inventory must complete inside
+  that snapshot before the dump passes start. `pg_dumpall` cannot import a
+  snapshot; the roles pass carries no role passwords.
+- No plaintext dump reaches disk: the passes stream straight into GnuPG, the
+  restore and every scan stream straight out of it, and the SQL gate reads the
+  stream on standard input.
 - Symmetric AES-256 with MDC integrity protection. Verification re-decrypts to
   the recorded digest, inspects the OpenPGP packets, and confirms a single-byte
   modification is rejected.
 - Every pipeline stage's exit status is checked explicitly: `set -e` is ignored
   inside a compound command in an `&&` list, so each pass records its own code.
 - The sandbox listens on loopback only, on a nonstandard port, with no preload
-  libraries and no archiving, and installs no outbound-capable extension. The
-  artifact is scanned for outbound constructs before any of it executes.
-- **Residual risk:** restore verification necessarily writes production rows as
-  plaintext into the sandbox data directory. It is deleted after a passing run,
+  libraries and no archiving, and installs no outbound-capable extension.
+- **Residual risk:** restore verification necessarily writes source rows as
+  plaintext into the sandbox data directory. It is deleted on every exit path,
   but the data existed in the clear for the duration and may remain in free
   space. Only full-disk encryption closes that window.
 - Store artifacts outside the repository, in a directory restricted to the owner
@@ -127,13 +230,14 @@ statement described above. Anything else is a failure.
 ## Scope
 
 **Covered:** schema, constraints, indexes, RLS policies, functions, grants, all
-application rows, and `auth` and `storage` table rows.
+application rows, `auth` and `storage` table rows, and the migration-history
+state.
 
 **Not covered:** Auth service configuration and secrets, `supabase_vault`
 contents, Edge Functions, API keys and JWT secrets, realtime and publication
 state, platform event triggers, database settings, platform-installed
-extensions, migration history, and point-in-time recovery. Restoring an artifact
-yields a working application database, not a clone of the hosted project.
+extensions, and point-in-time recovery. Restoring an artifact yields a working
+application database, not a clone of the hosted project.
 
 A recovery point does not carry over: capture a fresh one, verified, immediately
 before applying migrations.

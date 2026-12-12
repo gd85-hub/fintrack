@@ -81,3 +81,41 @@ select count(*)::text || '|' || count(distinct user_id)::text || '|'
   from public.expenses \g @OUT@/24_expenses_totals.txt
 
 select count(*)::text from public.categories where user_id is null \g @OUT@/25_template_categories.txt
+
+-- Single-column foreign keys, listed so the comparison can assert that the
+-- orphan scan actually covered every one of them. A scan that silently covered
+-- nothing used to look exactly like a scan that found nothing.
+select conname
+  from pg_constraint
+  where contype = 'f' and connamespace = 'public'::regnamespace and cardinality(conkey) = 1
+  order by 1 \g @OUT@/18_fk_single_column.txt
+
+-- Platform-schema row counts. The data pass carries auth and storage rows, so a
+-- restore that loses them must be caught here and not inferred from the public
+-- schema alone. Counts only: no row contents leave the database.
+select t.table_name || '|' ||
+       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from auth.%I', t.table_name), false, true, '')))[1]::text
+  from information_schema.tables t
+  where t.table_schema = 'auth' and t.table_type = 'BASE TABLE'
+  order by 1 \g @OUT@/30_auth_row_counts.txt
+
+select t.table_name || '|' ||
+       (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from storage.%I', t.table_name), false, true, '')))[1]::text
+  from information_schema.tables t
+  where t.table_schema = 'storage' and t.table_type = 'BASE TABLE'
+  order by 1 \g @OUT@/31_storage_row_counts.txt
+
+-- Migration history. The CLI's dump passes exclude supabase_migrations, so
+-- without capturing and comparing it separately a restored database would look
+-- complete while the project's migration history was gone. to_regclass and
+-- query_to_xml keep this runnable where the schema does not exist, which is
+-- production's current state, so "absent" is recorded as a fact rather than
+-- crashing the inventory or being mistaken for an empty table.
+select 'schema=' || case when to_regclass('supabase_migrations.schema_migrations') is null
+                         then 'absent' else 'present' end
+       || '|versions=' || case when to_regclass('supabase_migrations.schema_migrations') is null
+                               then ''
+                               else coalesce((xpath('/row/c/text()', query_to_xml(
+                                      'select coalesce(string_agg(version, '','' order by version), '''') as c from supabase_migrations.schema_migrations',
+                                      false, true, '')))[1]::text, '') end
+  \g @OUT@/32_migration_history.txt
