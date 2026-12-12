@@ -33,6 +33,7 @@ data, including the failure paths.
 | `auth-trigger.sh` | the auth-trigger remedy and its functional proof, shared by the orchestrator and the standalone check |
 | `verify-trigger.sh` | the same remedy against an existing artifact, with its recorded plaintext digest |
 | `expected-restore-errors.txt` | the only restore errors allowed to occur; anything else fails the run |
+| `platform-unrestored-tables.txt` | the only auth/storage tables whose row counts may differ; anything else fails the run |
 | `selftest.sh`, `selftest-platform.sql`, `selftest-data.sql` | synthetic end-to-end and failure-path tests |
 
 ## Prerequisites
@@ -162,7 +163,11 @@ row-level-security flags, policies, functions, relation ACLs, single-column
 foreign-key names, per-table row counts, per-currency money aggregates for
 expenses, subscriptions and receipts, EUR-anchor null counts, template-category
 counts, **per-table `auth` and `storage` row counts**, and the **migration
-history state**. Plus zero orphan rows across every single-column foreign key —
+history state**. The `auth` and `storage` counts are compared table by table,
+with one declared exception: the Auth and Storage services' own migration logs
+(`auth.schema_migrations`, `storage.migrations`), whose rows the CLI's dump
+passes do not carry. Those appear as `DECLARED` lines with both counts, and any
+other difference still fails the run. Plus zero orphan rows across every single-column foreign key —
 with the number of keys scanned asserted against the source's own list, so a
 scan that silently produced nothing cannot read as a clean result — and the
 absence of any outbound-capable extension, foreign server, untrusted language or
@@ -240,7 +245,7 @@ history, and these failure paths, none of which may print `PASS`:
 | `COPY ... FROM PROGRAM` injected into the artifact | the SQL gate, with no restore log written at all |
 | a statement that conflicts with the restored schema | the restore-error classifier |
 | the history part removed from the artifact | the part census |
-| one `auth` row removed from the artifact | the auth row-count comparison |
+| one `auth` row removed from the artifact | the per-table auth row-count comparison |
 | the trigger statement removed from the artifact | the auth-trigger remedy in phase 4b |
 | the sandbox unreachable during comparison | `BLOCKED|fk_orphans`, never `MATCH` |
 | `SIGINT` or `SIGTERM` mid-run | a non-zero exit with the sandbox, GnuPG home and temporaries gone |

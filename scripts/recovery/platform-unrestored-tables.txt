@@ -1,0 +1,16 @@
+# Platform service tables the CLI's own dump passes carry no data for, so a
+# restore cannot reproduce their rows. One "schema.table" per line; blank lines
+# and # comments are ignored.
+#
+# These are compared as DECLARED, with both counts recorded, instead of being
+# asserted identical. Every other table in auth and storage must still match
+# byte for byte, so this file is the whole exception list: widening it is a
+# deliberate, reviewable act, not something a run can do to itself.
+#
+# Verified against production on 2026-12-13 (SEARCH-02F.2B): the capture carried
+# 26 of 27 auth tables and 9 of 10 storage tables, the two below being the only
+# absences, and every other table matched row for row. These are the Auth and
+# Storage services' own schema-migration logs: the hosted services own them and
+# reconcile them on boot, exactly as supabase_migrations belongs to the CLI.
+auth.schema_migrations
+storage.migrations

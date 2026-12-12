@@ -31,3 +31,16 @@ create table if not exists storage.objects (
 insert into auth.schema_migrations (version)
   values ('20240101000000'), ('20240202000000'), ('20240303000000')
   on conflict do nothing;
+
+-- A second dependent-free platform table, so a test can remove one of its rows
+-- without touching auth.schema_migrations, whose rows the real CLI dump passes
+-- do not carry (see platform-unrestored-tables.txt).
+create table if not exists auth.audit_log_entries (
+  id      uuid primary key,
+  payload text
+);
+insert into auth.audit_log_entries (id, payload) values
+  ('00000000-0000-4000-8000-00000000a001', 'synthetic-a'),
+  ('00000000-0000-4000-8000-00000000a002', 'synthetic-b'),
+  ('00000000-0000-4000-8000-00000000a003', 'synthetic-c')
+  on conflict do nothing;

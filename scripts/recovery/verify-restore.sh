@@ -325,7 +325,9 @@ Safeguards exercised by this run
   - Restore errors: every distinct error matched a declared expectation in
     expected-restore-errors.txt. An undeclared error stops the run.
   - Platform rows: auth and storage per-table row counts were compared against the
-    same snapshot, not inferred from the public schema.
+    same snapshot, table by table, not inferred from the public schema. The service
+    tables listed in platform-unrestored-tables.txt are the only exceptions; they are
+    recorded with both counts, and any other difference fails the run.
   - Migration history: captured in its own pass and compared after restore, including
     the case where no history exists.
   - Auth trigger: recreated from the artifact's own statement, compared against
@@ -350,13 +352,18 @@ Recovery procedure
 Scope of this recovery point
   COVERED      application database recovery: schema, constraints, indexes, RLS
                policies, functions, grants, all application rows, the auth and storage
-               table rows, and the migration-history state.
+               table rows apart from the declared service tables below, and the
+               migration-history state.
   NOT COVERED  full Supabase platform recovery: Auth service configuration and secrets,
                supabase_vault contents, Edge Functions, API keys and JWT secrets,
                realtime/publication state, platform event triggers, database settings,
-               platform-installed extensions, and point-in-time recovery. Restoring
-               this artifact produces a working application database, not a clone of
-               the project.
+               platform-installed extensions, and point-in-time recovery. Also the Auth
+               and Storage services' own migration logs - auth.schema_migrations and
+               storage.migrations - whose rows the CLI's dump passes do not carry; the
+               hosted services own those tables and reconcile them themselves. See
+               platform-unrestored-tables.txt and the DECLARED lines of the comparison.
+               Restoring this artifact produces a working application database, not a
+               clone of the project.
 
 Limitations
   - Not a cluster image and not a PITR point.

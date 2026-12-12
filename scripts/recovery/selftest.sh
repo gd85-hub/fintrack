@@ -167,6 +167,10 @@ if run_verify good_absent; then
   grep -q "history_absent_marker=1" "$LOGS/good_absent.log" && ok "absent history recorded in the artifact" || bad "absent-history marker"
   grep -q "MATCH|30_auth_row_counts" "$WORK/comparison.txt" && ok "auth row counts compared and identical" || bad "auth row counts"
   grep -q "MATCH|31_storage_row_counts" "$WORK/comparison.txt" && ok "storage row counts compared and identical" || bad "storage row counts"
+  grep -q "DECLARED|30_auth_row_counts|auth.schema_migrations|source=" "$WORK/comparison.txt" \
+    && ok "the declared platform table is recorded with both counts, not silently skipped" || bad "declared platform table"
+  grep -q "DECLARED|31_storage_row_counts|storage.migrations|source=" "$WORK/comparison.txt" \
+    && ok "the declared storage service table is recorded too" || bad "declared storage table"
   grep -q "MATCH|32_migration_history" "$WORK/comparison.txt" && ok "migration-history state compared and identical" || bad "history comparison"
   grep -q "MATCH|fk_orphans|0 orphan rows across [1-9]" "$WORK/comparison.txt" && ok "FK scan covered a non-zero number of keys" || bad "FK scan coverage"
   grep -q "no statement reaches outside the sandbox" "$LOGS/good_absent.log" \
@@ -228,7 +232,9 @@ inject_unsafe() { printf '\nCOPY "public"."loot" FROM PROGRAM %s;\n' "'curl http
 inject_conflict() { printf '\nCREATE TABLE "public"."expenses" ("x" integer);\n' >> "$1"; }
 drop_history_part() { awk '/^-- @@FINTRACK-PART history /{skip=1} /^-- @@FINTRACK-END /{skip=0} !skip' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
 drop_trigger_stmt() { grep -v 'CREATE TRIGGER "on_auth_user_created_seed_categories"' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
-drop_auth_row() { awk 'BEGIN{done=0} /^COPY "auth"\."schema_migrations"/{c=1} {if (c==1 && done==0 && /^20240303000000/) {done=1; next} print}' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
+# A table that is NOT in platform-unrestored-tables.txt, so the loss has to be
+# caught by the comparison rather than filtered out as a declared exception.
+drop_auth_row() { awk 'BEGIN{done=0} /^COPY "auth"\."audit_log_entries"/{c=1} {if (c==1 && done==0 && /^00000000-0000-4000-8000-00000000a003/) {done=1; next} print}' "$1" > "$1.tmp" && mv "$1.tmp" "$1"; }
 
 if [ -n "$GOOD_ART" ]; then
   for case in "unsafe:inject_unsafe:unsafe SQL found in the artifact" \

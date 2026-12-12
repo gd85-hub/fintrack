@@ -22,7 +22,11 @@ IDENTICAL=(10_tables 11_columns 12_constraints 13_indexes 14_rls 15_policies
            16_functions 17_acls 18_fk_single_column 20_row_counts
            21_expenses_by_currency 22_subscriptions_by_currency
            23_receipts_by_currency 24_expenses_totals 25_template_categories
-           30_auth_row_counts 31_storage_row_counts 32_migration_history)
+           32_migration_history)
+# Platform row counts: identical table by table, except for the service tables
+# declared in platform-unrestored-tables.txt, whose rows the CLI's own dump
+# passes do not carry. Those are recorded with both counts, never ignored.
+PLATFORM=(30_auth_row_counts:auth 31_storage_row_counts:storage)
 # Recorded with both values, never asserted equal.
 RECORDED=(01_server_version 02_locale 03_extensions)
 
@@ -39,12 +43,20 @@ compare_abort() {
   local rc=$?
   if [ "$rc" != "0" ] && ! grep -q '^VERDICT|' "$REPORT" 2>/dev/null; then
     printf 'VERDICT|FAIL (aborted, exit %s)\n' "$rc" >> "$REPORT"
+    # Echo what it did collect: the report file is a temporary this run deletes,
+    # so an abort that printed nothing left the reader with no findings at all.
+    cat "$REPORT"
   fi
 }
 trap compare_abort EXIT
 
 if [ "$SAND_RC" != "0" ]; then
-  printf 'BLOCKED|sandbox_inventory|psql exit %s\n' "$SAND_RC" >> "$REPORT"
+  # The exit code alone sends the reader looking for a log this run deletes, so
+  # carry the first message into the report. DETAIL payloads are dropped and the
+  # line is capped, because a failing statement can quote row values.
+  REASON="$(grep -m1 -iE "error|fatal|panic|could not" "$WORK/inventory_sandbox.log" 2>/dev/null \
+            | sed -E 's/DETAIL:.*/DETAIL: <redacted>/; s/[[:cntrl:]]/ /g' | cut -c1-160 || true)"
+  printf 'BLOCKED|sandbox_inventory|psql exit %s|%s\n' "$SAND_RC" "${REASON:-no message in the log}" >> "$REPORT"
   fail=1
 fi
 # ON_ERROR_STOP=0 keeps collecting after a failed statement, so the exit code
@@ -70,6 +82,45 @@ for f in "${IDENTICAL[@]}"; do
     diff -u "$PROD/$f.txt" "$SAND/$f.txt" > "$WORK/diffs/diff_$f.txt" 2>&1 || true
     fail=1
   fi
+done
+
+DECL="$F1A/platform-unrestored-tables.txt"
+[ -f "$DECL" ] || rec_die "the platform-table declaration is missing: $DECL"
+for spec in "${PLATFORM[@]}"; do
+  f="${spec%%:*}"; schema="${spec#*:}"
+  if [ ! -f "$PROD/$f.txt" ]; then
+    printf 'MISSING-SOURCE|%s\n' "$f" >> "$REPORT"; fail=1; continue
+  fi
+  if [ ! -f "$SAND/$f.txt" ]; then
+    printf 'MISSING-SANDBOX|%s\n' "$f" >> "$REPORT"; fail=1; continue
+  fi
+  pat="$WORK/diffs/declared_$schema.pat"
+  : > "$pat"
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in "$schema".*) printf '^%s|\n' "${line#"$schema".}" >> "$pat" ;; esac
+  done < "$DECL"
+  grep -vf "$pat" "$PROD/$f.txt" > "$WORK/diffs/cmp_${f}_source.txt" || true
+  grep -vf "$pat" "$SAND/$f.txt" > "$WORK/diffs/cmp_${f}_sandbox.txt" || true
+  ndecl="$(wc -l < "$pat" | tr -d ' ')"
+  if diff -q "$WORK/diffs/cmp_${f}_source.txt" "$WORK/diffs/cmp_${f}_sandbox.txt" >/dev/null 2>&1; then
+    printf 'MATCH|%s|%s lines (%s declared platform tables compared separately)\n' \
+      "$f" "$(wc -l < "$WORK/diffs/cmp_${f}_source.txt" | tr -d ' ')" "$ndecl" >> "$REPORT"
+  else
+    printf 'DIFFER|%s\n' "$f" >> "$REPORT"
+    diff -u "$WORK/diffs/cmp_${f}_source.txt" "$WORK/diffs/cmp_${f}_sandbox.txt" > "$WORK/diffs/diff_$f.txt" 2>&1 || true
+    fail=1
+  fi
+  while IFS= read -r p; do
+    tbl="${p#^}"; tbl="${tbl%|}"
+    # A declared table may be absent on either side, and under pipefail a grep
+    # that matches nothing would otherwise abort the whole comparison.
+    src="$(grep "^$tbl|" "$PROD/$f.txt" 2>/dev/null | head -1 | cut -d'|' -f2 || true)"
+    sbx="$(grep "^$tbl|" "$SAND/$f.txt" 2>/dev/null | head -1 | cut -d'|' -f2 || true)"
+    printf 'DECLARED|%s|%s.%s|source=%s|sandbox=%s|platform-managed, rows not carried by the CLI dump passes\n' \
+      "$f" "$schema" "$tbl" "${src:-absent}" "${sbx:-absent}" >> "$REPORT"
+  done < "$pat"
 done
 
 for f in "${RECORDED[@]}"; do
