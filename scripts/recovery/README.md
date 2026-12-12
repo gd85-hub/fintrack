@@ -253,6 +253,7 @@ history, and these failure paths, none of which may print `PASS`:
 | `SANDBOX_PORT` pointing at the synthetic source cluster | `pg_isready`, with no database dropped on it, ownership never having been proven |
 | a registered path that cannot be removed | `[CLEANUP INCOMPLETE]` and no `PASS`, although every check passed |
 | a SQL scanner that exits non-zero | the gate's own exit code 2, not a clean stream |
+| a statement extracted from a multi-megabyte stream | the extraction reads to the end, so a closed pipe cannot look like a failed decryption |
 
 It needs no production access and writes nothing outside its scratch root, which
 it destroys at the end. It is the one place a passphrase may come from a file,

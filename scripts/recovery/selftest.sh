@@ -409,6 +409,48 @@ G_OUT="$(PATH="$FAKEBIN:$PATH" bash "$ROOT/gate_harness.sh" "$F1A" "$ROOT/g_find
 grep -q "^gate_scanner_failed|" "$ROOT/g_find.txt" && ok "F4: the failure is recorded in the findings file" || bad "F4: failure not recorded"
 rm -rf "$ROOT/fakebin" "$ROOT/g_find.txt" "$ROOT/g_lines.txt" "$ROOT/gate_clean.sql" "$ROOT/gate_unsafe.sql"
 
+# --------------------------------------------------------------------- F5 ---
+head2 "F5 extracting a statement must not break the decryption pipe"
+# The synthetic artifacts above are a few kilobytes, so a scan that closed the
+# pipe as soon as it had the statement still let GnuPG finish inside the pipe
+# buffer. At production size it cannot: this builds a stream far larger than any
+# pipe buffer, which is where the broken pipe looked like a decryption failure.
+BIGP="$ROOT/big_plain.sql"
+TRG='CREATE TRIGGER "on_auth_user_created_seed_categories" AFTER INSERT ON "auth"."users" FOR EACH ROW EXECUTE FUNCTION "public"."seed_user_categories"();'
+{
+  printf -- '-- @@FINTRACK-PART auth 20000101T000000Z\n'
+  printf '%s\n' "$TRG"
+  seq 1 60000 | sed -E 's/^/-- filler line /; s/$/ pushing the stream past the pipe buffer/'
+} > "$BIGP"
+gpg --batch --pinentry-mode loopback --passphrase-file "$PASS_FILE" --yes --quiet \
+    --symmetric --cipher-algo AES256 --s2k-mode 3 --s2k-digest-algo SHA512 \
+    --s2k-count 65011712 --force-mdc --compress-algo zlib \
+    --output "$ROOT/big.gpg" "$BIGP" 2>/dev/null
+printf '  stream: %s bytes plaintext, %s bytes encrypted\n' \
+  "$(stat -c %s "$BIGP" 2>/dev/null)" "$(stat -c %s "$ROOT/big.gpg" 2>/dev/null)"
+cat > "$ROOT/extract_harness.sh" <<'EOS'
+set -uo pipefail
+. "$1/lib.sh"
+. "$1/auth-trigger.sh"
+export GNUPGHOME="$2"
+rec_gnupg_home_init
+rec_extract_trigger_statement "$3" "$4" "$5"
+echo extract_ok
+EOS
+rc=0
+bash "$ROOT/extract_harness.sh" "$F1A" "$GPGRUN" "$ROOT/big.gpg" "$ROOT/big_stmt.sql" "$ROOT/big_gpg.log" \
+  > "$LOGS/f5_extract.log" 2>&1 || rc=$?
+if [ "$rc" = "0" ]; then ok "F5: the extraction survived a multi-megabyte stream (exit 0)"
+else bad "F5: extraction failed on a large stream (exit $rc)"; sed -n '1,4p' "$LOGS/f5_extract.log"; fi
+grep -q "extract_ok" "$LOGS/f5_extract.log" && ok "F5: no broken pipe reported as a decryption failure" \
+  || bad "F5: the harness did not finish"
+LINES="$(wc -l < "$ROOT/big_stmt.sql" 2>/dev/null | tr -d ' ' || true)"
+[ "${LINES:-0}" = "1" ] && ok "F5: exactly the one trigger statement was extracted" \
+  || bad "F5: wrong statement count (${LINES:-none})"
+grep -q "on_auth_user_created_seed_categories" "$ROOT/big_stmt.sql" 2>/dev/null \
+  && ok "F5: the extracted statement is the trigger" || bad "F5: extracted the wrong line"
+rm -f "$BIGP" "$ROOT/big.gpg" "$ROOT/big_stmt.sql" "$ROOT/big_gpg.log" "$ROOT/extract_harness.sh"
+
 head2 "summary"
 printf '  passed: %s\n  failed: %s\n' "$PASSED" "$FAILED"
 if [ "$FAILED" = "0" ]; then printf '\n[SELFTEST] PASS\n'; exit 0; fi

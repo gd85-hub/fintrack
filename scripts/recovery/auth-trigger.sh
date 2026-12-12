@@ -15,6 +15,30 @@ REC_TRIGGER_NAME="on_auth_user_created_seed_categories"
 REC_TRIGGER_SYNTH_ID="00000000-0000-4000-8000-00000000f1aa"
 REC_TRIGGER_SYNTH_EMAIL="f1a-synthetic@example.invalid"
 
+# rec_extract_trigger_statement <artifact> <out> <gpg-log>
+#
+# Reads the stream to the end on purpose. An awk that exits as soon as it has
+# the statement closes the pipe, and GnuPG then dies of a broken pipe on any
+# artifact larger than the pipe buffer - which reads exactly like a decryption
+# failure, and only shows up at production size. Both pipeline stages are
+# checked, so a scan that could not run cannot look like an absent statement.
+rec_extract_trigger_statement() {
+  local art="$1" out="$2" log="$3"
+  local -a C=()
+  set +e
+  rec_gpg_decrypt_to "$art" - "$log" \
+    | awk -v t="$REC_TRIGGER_NAME" '
+        BEGIN { f = 0; found = 0 }
+        found { next }
+        !f && $0 ~ ("CREATE (OR REPLACE )?TRIGGER \"" t "\"") { f = 1 }
+        f { print; if (/;[[:space:]]*$/) { f = 0; found = 1 } }
+      ' > "$out"
+  C=("${PIPESTATUS[@]}")
+  set -e
+  [ "${C[0]}" = "0" ] || rec_die "decryption failed while extracting the trigger statement (exit ${C[0]})"
+  [ "${C[1]}" = "0" ] || rec_die "the trigger-statement scan failed (exit ${C[1]})"
+}
+
 rec_auth_trigger_verify() {
   local F1A="$1" WORK="$2" ART="$3" DB="$4" P="${5:-t}"
   local stmt="$WORK/${P}_trigger_stmt.sql" def="$WORK/${P}_triggerdef.txt"
@@ -29,13 +53,7 @@ rec_auth_trigger_verify() {
 
   # The statement comes out of the artifact itself, so the remedy cannot drift
   # from what the source actually had.
-  set +e
-  rec_gpg_decrypt_to "$ART" - "$WORK/${P}_gpg_stmt.log" \
-    | awk -v t="$REC_TRIGGER_NAME" '$0 ~ ("CREATE (OR REPLACE )?TRIGGER \"" t "\"") {f=1} f{print; if (/;[[:space:]]*$/) exit}' \
-    > "$stmt"
-  C=("${PIPESTATUS[@]}")
-  set -e
-  [ "${C[0]}" = "0" ] || rec_die "decryption failed while extracting the trigger statement"
+  rec_extract_trigger_statement "$ART" "$stmt" "$WORK/${P}_gpg_stmt.log"
   rec_assert_nonempty_file "trigger statement in the artifact" "$stmt"
   rec_note "statement from the backup:"; sed 's/^/    /' "$stmt"
   rec_run "recreate the trigger" "${PSQL[@]}" -d "$DB" -v ON_ERROR_STOP=1 -f "$stmt" \
