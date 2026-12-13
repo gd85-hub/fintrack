@@ -146,7 +146,14 @@ sed -e "s|--quote-all-identifier |--quote-all-identifiers |" \
 case "$HISTORY_STATE" in
   schema=present*)
     cat > "$WORK/run_history.sh" <<HISTORY
+# The platform owns supabase_migrations and the CLI's ephemeral dump role has
+# no rights on it, so this pass assumes postgres for its own session - the same
+# role the inventory probe uses to read the history. --role issues SET ROLE over
+# SQL after connecting; a startup "options" parameter is rejected by the pooler
+# (FATAL (EAUTHQUERY) unsupported or invalid secret format). Read-only, one
+# pass, and nothing in production is granted or changed.
 pg_dump \\
+    --role=postgres \\
     --snapshot "$SNAPSHOT" \\
     --schema=supabase_migrations \\
     --no-owner --no-privileges --quote-all-identifiers
