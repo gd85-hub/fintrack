@@ -8,7 +8,7 @@ Owner-facing instructions for `supabase/migrations/20261203000000_search_normali
 | --- | --- |
 | Migration committed to `main` | **yes** |
 | Verified by executing the committed file in disposable PostgreSQL 15 and 17 | **yes**, on every push (`postgres-migration` CI job) |
-| Applied to the deployed database | **no** — this is the decision this runbook exists for |
+| Applied to the deployed database | **yes** — applied and verified 2026-12-13 (SEARCH-02F.2D); the post-migration checks of §6 were executed and passed |
 
 Committing and verifying are not deploying. Nothing in CI or in the app
 applies this migration, and no production credential is used anywhere in the

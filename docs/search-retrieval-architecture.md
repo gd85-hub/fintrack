@@ -497,8 +497,9 @@ evidence above:
 | **SEARCH-02E** | Home integration: scope switch between month and all history, reusing the accepted result model and presentation keys. |
 | **SEARCH-02F** | Live Web/Android verification, deployment checklist, and the owner-provided PostgreSQL/ICU confirmation. |
 
-Applying the migration to a deployed database stays a separate owner decision
-after SEARCH-02B.2C is reviewed.
+Applying the migration to a deployed database was a separate owner decision;
+it was taken and executed on 2026-12-13 (SEARCH-02F.2D). The scope table row
+above describes what SEARCH-02B.2C delivered at authoring time.
 
 SEARCH-02C's accepted concrete transport contract, cursor, ACL and rollback
 order are documented in [`search-historical-rpc.md`](./search-historical-rpc.md).

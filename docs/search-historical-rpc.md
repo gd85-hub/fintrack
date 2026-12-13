@@ -5,9 +5,14 @@ Owner and client-implementation reference for
 
 ## Status
 
-The migration is committed code and is exercised in disposable PostgreSQL 15
-and 17 by CI. It has **not** been applied to a deployed database. The client
-wrapper, scope switch and Home integration remain SEARCH-02D/02E.
+The migration is committed code, is exercised in disposable PostgreSQL 15 and
+17 by CI, and was **applied to the deployed project on 2026-12-13**
+(SEARCH-02F.2D): the contract below — signature, bounds, envelope, ACL and
+account isolation — was re-verified there against real data. The client
+wrapper, scope switch and Home integration remain SEARCH-02D/02E, and the
+`HISTORICAL_SEARCH_UI` gate stays `false` until the live Web/Android acceptance
+in [`search-activation-acceptance.md`](./search-activation-acceptance.md)
+passes.
 
 The RPC depends on `20261203000000_search_normalization_v1.sql`. Absence of
 either `public.search_purchases_v1` or its normalization foundation means that

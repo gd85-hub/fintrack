@@ -166,6 +166,16 @@ jest.mock('../../components/ds/StatusBanner', () => {
   return { StatusBanner };
 });
 
+// This suite characterizes the month-local SEARCH-01 search, so it pins the
+// deployment gate off instead of reading the shipped value: the gate-disabled
+// assertions below must keep describing the disabled state after the flag is
+// flipped on for release.
+jest.mock('../features', () => ({
+  ANCHOR_DISPLAY: true,
+  HISTORICAL_SEARCH_UI: false,
+  PASSWORD_RESET_UI: false,
+}));
+
 const mockT = (key: string) => key;
 jest.mock('../../contexts/LanguageContext', () => ({
   useLanguage: () => ({ locale: 'en', t: mockT }),
