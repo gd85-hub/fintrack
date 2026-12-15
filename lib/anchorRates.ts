@@ -384,22 +384,33 @@ export async function fetchLatestAnchorRates(
   }
 
   const read = async () => {
-    const { data, error } = await supabase
-      .from('fx_rates')
-      .select(RATE_SELECTION)
-      .eq('base_currency', ANCHOR_CURRENCY)
-      .in('quote_currency', wanted)
-      .lte('date', onOrBeforeISO)
-      .order('date', { ascending: false });
-
-    if (error) {
-      throw error;
-    }
-
     const rates = new Map<string, LatestAnchorRate>();
-    for (const row of parseSelectedRows(data)) {
-      if (!rates.has(row.quote)) {
-        rates.set(row.quote, {
+    // A global date sort across several quote currencies can be truncated by
+    // PostgREST before a sparse currency appears. Read one bounded latest row
+    // per quote instead. Sequential reads keep concurrency bounded regardless
+    // of how many codes a caller supplies, and any failed read rejects the
+    // whole operation rather than returning a partial map.
+    for (const quote of wanted) {
+      const { data, error } = await supabase
+        .from('fx_rates')
+        .select(RATE_SELECTION)
+        .eq('base_currency', ANCHOR_CURRENCY)
+        .eq('quote_currency', quote)
+        .lte('date', onOrBeforeISO)
+        .order('date', { ascending: false })
+        .limit(1);
+
+      if (error) {
+        throw error;
+      }
+
+      const row = pickRateOnOrBefore(
+        parseSelectedRows(data),
+        quote,
+        onOrBeforeISO,
+      );
+      if (row) {
+        rates.set(quote, {
           date: row.date,
           ratePerEur: row.ratePerEur,
         });

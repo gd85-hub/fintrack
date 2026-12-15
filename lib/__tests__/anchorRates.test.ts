@@ -132,14 +132,21 @@ function rateQuery(data: unknown[]) {
   };
 }
 
-function latestRatesQuery(data: unknown[]) {
-  const order = jest.fn(async () => ({ data, error: null }));
+function latestRateQuery(data: unknown[], error: unknown = null) {
+  const limit = jest.fn(async () => ({ data, error }));
+  const order = jest.fn(() => ({ limit }));
   const lte = jest.fn(() => ({ order }));
-  const quoteIn = jest.fn(() => ({ lte }));
-  const baseEq = jest.fn(() => ({ in: quoteIn }));
+  const quoteEq = jest.fn(() => ({ lte }));
+  const baseEq = jest.fn(() => ({ eq: quoteEq }));
   const select = jest.fn(() => ({ eq: baseEq }));
   return {
     client: { select } as unknown as ReturnType<typeof supabase.from>,
+    baseEq,
+    limit,
+    lte,
+    order,
+    quoteEq,
+    select,
   };
 }
 
@@ -583,37 +590,107 @@ describe('fetchLatestAnchorRates', () => {
     invokeMock.mockImplementation(async () => ({ data: null, error: null }));
   });
 
-  it('returns the newest stored rate per quote without syncing', async () => {
-    fromMock.mockReturnValueOnce(
-      latestRatesQuery([
-        { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
-        { date: '2026-11-11', quote_currency: 'RSD', rate: '117.2' },
-        { date: '2026-11-10', quote_currency: 'USD', rate: '1.07' },
-      ]).client,
-    );
+  it('reads the latest same-day rate independently for every quote', async () => {
+    const usd = latestRateQuery([
+      { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
+    ]);
+    const rsd = latestRateQuery([
+      { date: '2026-11-12', quote_currency: 'RSD', rate: '117.2' },
+    ]);
+    fromMock
+      .mockReturnValueOnce(usd.client)
+      .mockReturnValueOnce(rsd.client);
 
     const rates = await fetchLatestAnchorRates(
-      ['USD', 'RSD', 'EUR', ' usd '],
+      ['USD', 'RSD'],
       '2026-11-13',
     );
 
     expect([...rates.entries()]).toEqual([
       ['USD', { date: '2026-11-12', ratePerEur: 1.08 }],
-      ['RSD', { date: '2026-11-11', ratePerEur: 117.2 }],
+      ['RSD', { date: '2026-11-12', ratePerEur: 117.2 }],
     ]);
+    expect(usd.baseEq).toHaveBeenCalledWith('base_currency', 'EUR');
+    expect(usd.quoteEq).toHaveBeenCalledWith('quote_currency', 'USD');
+    expect(usd.lte).toHaveBeenCalledWith('date', '2026-11-13');
+    expect(usd.order).toHaveBeenCalledWith('date', { ascending: false });
+    expect(usd.limit).toHaveBeenCalledWith(1);
+    expect(rsd.quoteEq).toHaveBeenCalledWith('quote_currency', 'RSD');
     expect(invokeMock).not.toHaveBeenCalled();
   });
 
-  it('syncs once when a quote is missing and returns the refreshed map', async () => {
+  it('keeps different latest dates for different quotes', async () => {
     fromMock
       .mockReturnValueOnce(
-        latestRatesQuery([
+        latestRateQuery([
           { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
         ]).client,
       )
       .mockReturnValueOnce(
-        latestRatesQuery([
+        latestRateQuery([
+          { date: '2026-10-31', quote_currency: 'RSD', rate: '117.2' },
+        ]).client,
+      );
+
+    await expect(
+      fetchLatestAnchorRates(['USD', 'RSD'], '2026-11-13'),
+    ).resolves.toEqual(
+      new Map([
+        ['USD', { date: '2026-11-12', ratePerEur: 1.08 }],
+        ['RSD', { date: '2026-10-31', ratePerEur: 117.2 }],
+      ]),
+    );
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('does not lose a sparse quote behind a dense quote server cap', async () => {
+    const denseUsdRows = dailyRows(1000, '2026-11-13', 'USD');
+    const sparseRsdRow = {
+      date: '2020-01-02',
+      quote_currency: 'RSD',
+      rate: '117.2',
+    };
+    // The former global date sort would fill the first 1,000 server-capped
+    // rows with USD and omit RSD entirely. Per-quote limit(1) reads both.
+    expect([...denseUsdRows, sparseRsdRow].slice(0, 1000)).not.toContainEqual(
+      sparseRsdRow,
+    );
+    const latestUsd = denseUsdRows[0];
+    if (!latestUsd) {
+      throw new Error('dense fixture must contain a latest USD row');
+    }
+    fromMock
+      .mockReturnValueOnce(latestRateQuery([latestUsd]).client)
+      .mockReturnValueOnce(latestRateQuery([sparseRsdRow]).client);
+
+    const rates = await fetchLatestAnchorRates(
+      ['USD', 'RSD'],
+      '2026-11-13',
+    );
+
+    expect(rates.get('RSD')).toEqual({
+      date: '2020-01-02',
+      ratePerEur: 117.2,
+    });
+    expect(fromMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('syncs once for a genuinely missing quote and rereads every quote', async () => {
+    fromMock
+      .mockReturnValueOnce(
+        latestRateQuery([
           { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
+        ]).client,
+      )
+      .mockReturnValueOnce(latestRateQuery([]).client)
+      .mockReturnValueOnce(
+        latestRateQuery([
+          { date: '2026-11-13', quote_currency: 'USD', rate: '1.09' },
+        ]).client,
+      )
+      .mockReturnValueOnce(
+        latestRateQuery([
           { date: '2026-11-12', quote_currency: 'RUB', rate: '92.5' },
         ]).client,
       );
@@ -627,10 +704,104 @@ describe('fetchLatestAnchorRates', () => {
     expect(invokeMock).toHaveBeenCalledWith('sync-rates', {
       body: { dates: ['2026-11-13'] },
     });
+    expect(fromMock).toHaveBeenCalledTimes(4);
+    expect(rates.get('USD')).toEqual({
+      date: '2026-11-13',
+      ratePerEur: 1.09,
+    });
     expect(rates.get('RUB')).toEqual({
       date: '2026-11-12',
       ratePerEur: 92.5,
     });
+  });
+
+  it('does not accept a rate later than the requested date', async () => {
+    const initial = latestRateQuery([
+      { date: '2026-11-14', quote_currency: 'USD', rate: '1.08' },
+    ]);
+    const refreshed = latestRateQuery([
+      { date: '2026-11-14', quote_currency: 'USD', rate: '1.08' },
+    ]);
+    fromMock
+      .mockReturnValueOnce(initial.client)
+      .mockReturnValueOnce(refreshed.client);
+
+    await expect(
+      fetchLatestAnchorRates(['USD'], '2026-11-13'),
+    ).resolves.toEqual(new Map());
+    expect(initial.lte).toHaveBeenCalledWith('date', '2026-11-13');
+    expect(refreshed.lte).toHaveBeenCalledWith('date', '2026-11-13');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('normalizes and deduplicates quote codes before reading', async () => {
+    fromMock.mockReturnValueOnce(
+      latestRateQuery([
+        { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
+      ]).client,
+    );
+
+    await expect(
+      fetchLatestAnchorRates(
+        [' usd ', 'USD', 'Usd', 'EUR', ' eur ', 'invalid'],
+        '2026-11-13',
+      ),
+    ).resolves.toEqual(
+      new Map([['USD', { date: '2026-11-12', ratePerEur: 1.08 }]]),
+    );
+    expect(fromMock).toHaveBeenCalledTimes(1);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('rejects the whole read when one quote query fails', async () => {
+    const readError = { message: 'rate-read-failed' };
+    fromMock
+      .mockReturnValueOnce(
+        latestRateQuery([
+          { date: '2026-11-12', quote_currency: 'USD', rate: '1.08' },
+        ]).client,
+      )
+      .mockReturnValueOnce(latestRateQuery([], readError).client);
+
+    await expect(
+      fetchLatestAnchorRates(['USD', 'RSD'], '2026-11-13'),
+    ).rejects.toBe(readError);
+    expect(fromMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it('never returns invalid rates as valid values', async () => {
+    fromMock
+      .mockReturnValueOnce(
+        latestRateQuery([
+          { date: '2026-11-12', quote_currency: 'USD', rate: 0 },
+        ]).client,
+      )
+      .mockReturnValueOnce(
+        latestRateQuery([
+          { date: '2026-11-12', quote_currency: 'RSD', rate: 'not-a-rate' },
+        ]).client,
+      )
+      .mockReturnValueOnce(
+        latestRateQuery([
+          { date: '2026-11-12', quote_currency: 'USD', rate: -1 },
+        ]).client,
+      )
+      .mockReturnValueOnce(
+        latestRateQuery([
+          {
+            date: '2026-11-12',
+            quote_currency: 'RSD',
+            rate: Number.POSITIVE_INFINITY,
+          },
+        ]).client,
+      );
+
+    await expect(
+      fetchLatestAnchorRates(['USD', 'RSD'], '2026-11-13'),
+    ).resolves.toEqual(new Map());
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+    expect(fromMock).toHaveBeenCalledTimes(4);
   });
 
   it('returns early for an empty quote list', async () => {

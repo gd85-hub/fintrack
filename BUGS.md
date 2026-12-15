@@ -58,6 +58,15 @@ Each open bug records severity, affected area, code evidence, reproduction, and 
 
 ## Fixed
 
+### FX-LATEST-01 · ✅ Latest rate for a sparse currency could disappear behind the PostgREST row cap
+
+- **Area:** currency-management latest rates (`lib/anchorRates.ts` → `fetchLatestAnchorRates`)
+- **Evidence:** the function queried every requested quote in one unpaginated `.in('quote_currency', wanted)` read ordered globally by `date DESC`. If one dense currency filled the server-capped page with rows newer than a sparse currency's last rate, the sparse rate never reached the client. It was then treated as missing, causing an unnecessary `sync-rates` call and potentially remaining unavailable after the same truncated reread.
+- **Resolution:** normalize/deduplicate requested codes, skip EUR, then issue one sequential bounded lookup per quote: `base_currency = EUR`, exact `quote_currency`, `date <= onOrBeforeISO`, `date DESC`, `limit(1)`. A failed quote read rejects the entire operation; no partial map is returned. Only a genuine miss after all reads triggers one synchronization, followed by a complete per-quote reread. Existing parsing still rejects invalid/future/mismatched values.
+- **Schema/index evidence:** `fx_rates` has `rate numeric(18,8) NOT NULL CHECK (rate > 0)` and primary key `(date, base_currency, quote_currency)`, which guarantees one positive rate per date/pair and provides date ordering for the bounded lookup. No schema/RLS/index change was required.
+- **Coverage:** same/different latest dates, a rare RSD row displaced by 1000 newer USD rows under the old global cap, no unnecessary sync, true miss + one sync + reread, future date rejection, normalization/dedup/EUR/invalid codes, one-query failure rejecting the whole operation, and invalid rates remaining invalid.
+- **Not changed:** frozen EUR anchors, rate providers, conversion formulas, supported currencies, range retrieval, persistence, UI, schema, RLS and production data.
+
 ### BUG-16 · ✅ Historical FX range reads could be silently truncated
 
 - **Area:** FX anchor rates (`lib/anchorRates.ts`)
