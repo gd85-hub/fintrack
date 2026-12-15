@@ -110,6 +110,17 @@ output anywhere**: it prints the ephemeral role's password in plaintext. The
 scripts parse it without `eval`, keep it in the environment only, and never
 write or echo it.
 
+**If a capture fails.** Read the last lines first. A run that ends without
+`[BLOCKED] the snapshot holder ... could not be confirmed released` has already
+let the source go — the server was asked and answered — so nothing on the source
+needs attention and the run can simply be repeated. If that line *is* there, the
+source still has an open backend holding the snapshot and `ACCESS SHARE` on the
+captured tables: run the statement the message prints (it matches on the backend
+pid **and** its `backend_start`, so it cannot hit anything else), confirm it is
+gone, and only then apply any migration. The same applies after a `SIGKILL`, a
+crash or a power loss during a capture, where no cleanup ran at all: there the
+identity is in `$WORK/holder_id.txt`, which is kept until release is confirmed.
+
 ## Restore order, and the one statement that needs replaying
 
 The auth DDL must be restored before the application schema, because public
@@ -231,6 +242,25 @@ Each is still required to be non-empty on both sides.
   production rows behind in a plaintext data directory reports
   `[RESULT] FAIL  every check passed, but cleanup did not complete` and exits
   non-zero. Nothing in the body of a script prints `PASS`.
+- **The snapshot holder is let go, and the server says so.** The capture holds
+  one session open on the source for the exported snapshot, which also holds
+  `ACCESS SHARE` on every captured table. Before that session opens its
+  transaction it records its own identity — backend pid **and** `backend_start`
+  in microseconds — and `capture.sh` keeps that identity in memory. On every
+  exit path, success, handled error and `INT`/`TERM` alike, the local `psql` is
+  stopped and then `pg_stat_activity` is asked whether a backend matching the
+  *full* identity is still open; only `0` counts as released. A pid on its own
+  never authorises `pg_terminate_backend`, so an identity left over from an
+  earlier run, or a pid the operating system has since reused, cannot cost an
+  unrelated session its backend. `[capture] OK` is printed from the cleanup
+  path, after that confirmation. If the server cannot be asked, the run exits
+  non-zero, prints the backend to end and the exact query to end it with, and
+  keeps the identity file for diagnosis. The attempt is bounded
+  (`REC_HOLDER_TRIES` × connect/statement timeouts), so cleanup cannot hang.
+  **Not covered:** `SIGKILL` of the capture, a power loss, or a source that
+  stays unreachable. Nothing runs or nothing can be asked in those cases, so the
+  holder is left for the operator — which is exactly why an unconfirmed release
+  is a failure and not a silent success.
 
 ## Self-test
 
@@ -254,6 +284,19 @@ history, and these failure paths, none of which may print `PASS`:
 | a registered path that cannot be removed | `[CLEANUP INCOMPLETE]` and no `PASS`, although every check passed |
 | a SQL scanner that exits non-zero | the gate's own exit code 2, not a clean stream |
 | a statement extracted from a multi-megabyte stream | the extraction reads to the end, so a closed pipe cannot look like a failed decryption |
+
+Section `G` drives `capture.sh` directly, with the fault injected from outside
+the script, and then asks the synthetic server what is still open:
+
+| Case | Must end with |
+| --- | --- |
+| a successful capture | the holder confirmed gone from `pg_stat_activity`, the release run once, `OK` printed only after that confirmation, and the identity recorded before `BEGIN` |
+| a failing dump pass, a failing GnuPG step, a failing inventory | a non-zero exit, no `OK`, no session left open, and no artifact, stamp, snapshot id or inventory left to read as a recovery point |
+| `SIGINT` or `SIGTERM` during a dump pass | the same, for both signals |
+| an identity file naming a pid that is not this run's backend | nothing terminated, the release reported as confirmed, and a repeat call that is a no-op |
+| a source that cannot be asked | a non-zero release, the backend and the query to end it with printed, no credential or connection string in the diagnosis, and the identity file kept |
+| an identifier planted in the work directory before the run | the planted session untouched, and the run's own holder released all the same |
+| the identity file removed while the holder is open | the holder still released, from the identity the capture holds in memory |
 
 It needs no production access and writes nothing outside its scratch root, which
 it destroys at the end. It is the one place a passphrase may come from a file,

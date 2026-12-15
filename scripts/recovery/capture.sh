@@ -21,45 +21,33 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 echo "[capture] utc stamp      : $STAMP"
 
 ART="$DEST/fintrack_${STAMP}.sql.gpg"
-HOLD_PID=""
 CAPTURE_OK=0
-# Scoped cleanup: the snapshot holder is always released, and a failed run
-# leaves behind neither a partial artifact nor the inventory's figures. The
-# GnuPG home and the sandbox belong to the caller, which owns their lifetime.
-release_holder() {
-  local pid="" left="" i
-  if [ -s "$WORK/holder_pid.txt" ]; then pid="$(tr -d ' \r\n' < "$WORK/holder_pid.txt")"; fi
-  if [ -n "$HOLD_PID" ]; then
-    kill "$HOLD_PID" 2>/dev/null || true
-    wait "$HOLD_PID" 2>/dev/null || true
-  fi
-  case "$pid" in ''|*[!0-9]*) rm -f "$WORK/holder_pid.txt"; return 0 ;; esac
-  for i in 1 2 3 4 5; do
-    psql -X -At -c "select pg_terminate_backend($pid) where exists (select 1 from pg_stat_activity where pid = $pid)" \
-      > /dev/null 2>&1 || true
-    left="$(psql -X -At -c "select count(*) from pg_stat_activity where pid = $pid" 2>/dev/null || echo "?")"
-    if [ "$left" = "0" ]; then break; fi
-    sleep 2
-  done
-  rm -f "$WORK/holder_pid.txt"
-  if [ "$left" != "0" ]; then
-    printf '[BLOCKED] the snapshot holder (backend %s) is still open on the source.\n' "$pid" >&2
-    printf '          It holds a transaction snapshot and ACCESS SHARE locks: end it before\n' >&2
-    printf '          applying any migration (select pg_terminate_backend(%s)).\n' "$pid" >&2
-    return 1
-  fi
-  echo "[capture] snapshot holder backend $pid terminated on the server"
-  return 0
-}
+# A failed run must leave nothing a later step could mistake for a recovery
+# point, so the previous run's recorded facts go before this one starts: an
+# aborted capture then has no stamp, snapshot id, artifact path or history
+# state at all, rather than the last successful run's.
+rm -f "$WORK/stamp.txt" "$WORK/snapshot_id.txt" "$WORK/artifact.txt" "$WORK/history_state.txt"
+rec_holder_arm "$WORK/holder_id.txt"
 
+# Scoped cleanup: the snapshot holder is always released and the release is
+# confirmed by PostgreSQL itself, and a failed run leaves behind neither a
+# partial artifact nor the inventory's figures. The GnuPG home and the sandbox
+# belong to the caller, which owns their lifetime. The success line is printed
+# from here, after the release is confirmed: a capture whose holder is still
+# open on the source has not finished, however many passes succeeded.
 capture_cleanup() {
   local rc=$?
   trap - EXIT
-  release_holder || rc=1
+  rec_holder_release || rc=$(( rc == 0 ? 1 : rc ))
   if [ "$CAPTURE_OK" != "1" ]; then
     rm -f "$ART" 2>/dev/null || true
     rm -rf "$WORK/inv_prod" 2>/dev/null || true
-    echo "[capture] failed run: partial artifact and inventory figures removed" >&2
+    rm -f "$WORK/stamp.txt" "$WORK/snapshot_id.txt" "$WORK/artifact.txt" "$WORK/history_state.txt"
+    echo "[capture] failed run: partial artifact, recorded facts and inventory figures removed" >&2
+  elif [ "$rc" = "0" ]; then
+    echo "[capture] OK"
+  else
+    printf '[capture] FAILED  every pass succeeded, but the snapshot holder was not released\n' >&2
   fi
   exit "$rc"
 }
@@ -77,9 +65,11 @@ sed "s|@OUT@|$WORK/inv_prod|g" "$F1A/inventory.sql.tmpl" > "$WORK/inventory_prod
   echo "set role postgres;"
   echo "set statement_timeout = 0;"
   echo "set idle_in_transaction_session_timeout = 0;"
+  # The identity goes down before the transaction opens, so there is no instant
+  # at which a holder exists that the cleanup path cannot name and confirm.
+  rec_holder_sql_prologue
   echo "begin isolation level repeatable read;"
   echo "select pg_export_snapshot() \\g $WORK/inv_prod/00_snapshot.txt"
-  echo "select pg_backend_pid() \\g $WORK/holder_pid.txt"
   cat "$WORK/inventory_prod.sql"
   echo "select 'done' \\g $WORK/inv_prod/98_inventory_done.txt"
     # Many short waits, not one long one: the backend writes a row every two
@@ -91,11 +81,24 @@ sed "s|@OUT@|$WORK/inv_prod|g" "$F1A/inventory.sql.tmpl" > "$WORK/inventory_prod
 
 rm -f "$WORK/inv_prod/00_snapshot.txt" "$WORK/inv_prod/98_inventory_done.txt"
 psql -X -q -f "$WORK/hold.sql" > "$WORK/hold.log" 2>&1 &
-HOLD_PID=$!
+rec_holder_adopt_child "$!"
+
+# The identity first, the snapshot second: every later failure, including a
+# snapshot that never arrives, then has a backend to name and to confirm gone.
+for _ in $(seq 1 60); do
+  [ -s "$WORK/holder_id.txt" ] && break
+  if ! kill -0 "$REC_HOLDER_CHILD" 2>/dev/null; then
+    sed -n '1,40p' "$WORK/hold.log" >&2; rec_die "snapshot holder exited before recording its identity"
+  fi
+  sleep 1
+done
+rec_holder_note_identity || {
+  sed -n '1,40p' "$WORK/hold.log" >&2; rec_die "the snapshot holder never recorded its backend identity"; }
+echo "[capture] holder backend : ${REC_HOLDER_ID%%|*}"
 
 for _ in $(seq 1 120); do
   [ -s "$WORK/inv_prod/00_snapshot.txt" ] && break
-  if ! kill -0 "$HOLD_PID" 2>/dev/null; then
+  if ! kill -0 "$REC_HOLDER_CHILD" 2>/dev/null; then
     sed -n '1,40p' "$WORK/hold.log" >&2; rec_die "snapshot holder exited early"
   fi
   sleep 1
@@ -112,7 +115,7 @@ echo "[capture] shared snapshot: $SNAPSHOT"
 # so the migration-history state is known from the same instant as the data.
 for _ in $(seq 1 300); do
   [ -s "$WORK/inv_prod/98_inventory_done.txt" ] && break
-  if ! kill -0 "$HOLD_PID" 2>/dev/null; then
+  if ! kill -0 "$REC_HOLDER_CHILD" 2>/dev/null; then
     sed -n '1,60p' "$WORK/hold.log" >&2; rec_die "snapshot holder died during the inventory"
   fi
   sleep 1
@@ -227,13 +230,12 @@ if [ "${CODES[0]}" != "0" ] || [ "${CODES[1]}" != "0" ] || [ "$OK_PARTS" != "$WA
 fi
 [ -s "$ART" ] || rec_die "artifact is empty"
 
-kill "$HOLD_PID" 2>/dev/null || true
-wait "$HOLD_PID" 2>/dev/null || true
-HOLD_PID=""
+# The recovery point is recorded only once the source is provably let go. The
+# cleanup path calls this again; the second call is a no-op by construction.
+rec_holder_release || rec_die "the capture succeeded but its snapshot holder could not be released"
 printf '%s\n' "$STAMP" > "$WORK/stamp.txt"
 printf '%s\n' "$SNAPSHOT" > "$WORK/snapshot_id.txt"
 printf '%s\n' "$ART" > "$WORK/artifact.txt"
 printf '%s\n' "$HISTORY_STATE" > "$WORK/history_state.txt"
 CAPTURE_OK=1
 echo "[capture] source access finished"
-echo "[capture] OK"

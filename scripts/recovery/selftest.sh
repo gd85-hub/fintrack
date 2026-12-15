@@ -451,6 +451,277 @@ grep -q "on_auth_user_created_seed_categories" "$ROOT/big_stmt.sql" 2>/dev/null 
   && ok "F5: the extracted statement is the trigger" || bad "F5: extracted the wrong line"
 rm -f "$BIGP" "$ROOT/big.gpg" "$ROOT/big_stmt.sql" "$ROOT/big_gpg.log" "$ROOT/extract_harness.sh"
 
+# --------------------------------------------------------------------- G ---
+# Regression tests for RECOVERY-01. A capture that fails must still let the
+# source go: the holder session owns an exported snapshot and ACCESS SHARE on
+# every captured table, so a leaked one blocks the next migration. These drive
+# capture.sh directly against the synthetic source, with the fault injected from
+# outside the script, and then ask the server whether anything is still open.
+head2 "G  the snapshot holder is released on every capture path"
+
+cap_run() {  # cap_run <label> [F1A override]; env is taken from the caller
+  local label="$1" f1a="${2:-$F1A}" rc=0
+  rm -rf "$WORK/inv_prod"; mkdir -p "$WORK/inv_prod"
+  bash "$f1a/capture.sh" "$f1a" "$WORK" "$DEST" > "$LOGS/cap_$label.log" 2>&1 || rc=$?
+  printf '%s\n' "$rc" > "$LOGS/cap_$label.rc"
+  return "$rc"
+}
+assert_no_point() {  # a failed capture must leave nothing that reads as a point
+  local label="$1" left=""
+  [ -e "$WORK/stamp.txt" ]         && left="$left stamp.txt"
+  [ -e "$WORK/snapshot_id.txt" ]   && left="$left snapshot_id.txt"
+  [ -e "$WORK/artifact.txt" ]      && left="$left artifact.txt"
+  [ -e "$WORK/history_state.txt" ] && left="$left history_state.txt"
+  [ -e "$WORK/inv_prod" ]          && left="$left inv_prod"
+  if [ -z "$left" ]; then ok "$label: no artifact path, stamp or inventory left to mistake for a recovery point"
+  else bad "$label: a failed capture left:$left"; fi
+}
+assert_no_ok() {
+  if grep -q "^\[capture\] OK" "$LOGS/cap_$1.log"; then bad "$2: the capture still reported OK"
+  else ok "$2: no success line"; fi
+}
+reap_source() {  # end anything this section deliberately left open
+  "${SRCQ[@]}" -At -d "$SRC_DB" -c "select pg_terminate_backend(pid) from pg_stat_activity where datname = '$SRC_DB' and pid <> pg_backend_pid() and (xact_start is not null or query like 'select pg_sleep%')" >/dev/null 2>&1
+  sleep 1
+}
+
+reap_source
+rm -f "$WORK/stamp.txt" "$WORK/snapshot_id.txt" "$WORK/artifact.txt" "$WORK/history_state.txt"
+
+head2 "G1 a successful capture reports OK only after the release is confirmed"
+if cap_run g_ok; then
+  ok "G1: capture exited 0"
+  assert_source_clean "G1"
+  CONF_AT="$(grep -n "snapshot holder: backend [0-9]* terminated, and pg_stat_activity confirms" "$LOGS/cap_g_ok.log" | head -1 | cut -d: -f1)"
+  OK_AT="$(grep -n "^\[capture\] OK" "$LOGS/cap_g_ok.log" | head -1 | cut -d: -f1)"
+  if [ -n "$CONF_AT" ] && [ -n "$OK_AT" ] && [ "$CONF_AT" -lt "$OK_AT" ]; then
+    ok "G1: release confirmed on the server (line $CONF_AT) before OK was printed (line $OK_AT)"
+  else bad "G1: OK was not printed after a confirmed release (confirm=$CONF_AT ok=$OK_AT)"; fi
+  N_CONF="$(grep -c "snapshot holder: backend [0-9]* terminated, and pg_stat_activity confirms" "$LOGS/cap_g_ok.log")"
+  [ "$N_CONF" = "1" ] && ok "G1: the cleanup path's second release call was a no-op (one confirmation, not two)" \
+    || bad "G1: the release ran $N_CONF times, so it is not idempotent"
+  if [ -s "$WORK/hold.sql" ]; then
+    ID_AT="$(grep -n "holder_id.txt" "$WORK/hold.sql" | head -1 | cut -d: -f1)"
+    BEGIN_AT="$(grep -n "^begin isolation level repeatable read;" "$WORK/hold.sql" | head -1 | cut -d: -f1)"
+    if [ -n "$ID_AT" ] && [ -n "$BEGIN_AT" ] && [ "$ID_AT" -lt "$BEGIN_AT" ]; then
+      ok "G1: the holder records its identity (line $ID_AT) before it opens the transaction (line $BEGIN_AT)"
+    else bad "G1: the identity is not recorded before BEGIN (id=$ID_AT begin=$BEGIN_AT)"; fi
+  else bad "G1: no hold.sql to inspect"; fi
+  [ ! -e "$WORK/holder_id.txt" ] && ok "G1: the identity file is removed once release is confirmed" \
+    || bad "G1: the identity file outlived a confirmed release"
+else
+  bad "G1: capture failed on the happy path"; sed -n '1,20p' "$LOGS/cap_g_ok.log"
+fi
+
+head2 "G2 a failing dump pass releases the holder and leaves no recovery point"
+cp "$WORK/official_data.txt" "$ROOT/official_data.keep"
+printf 'pg_dump \\\n    --no-such-option-exists\n' > "$WORK/official_data.txt"
+BEFORE_ARTS="$(ls "$DEST"/fintrack_*.sql.gpg 2>/dev/null | wc -l | tr -d ' ')"
+rc=0; cap_run g_faildump || rc=$?
+[ "$rc" != "0" ] && ok "G2: capture exited $rc" || bad "G2: capture exited 0 although a pass failed"
+assert_no_ok g_faildump "G2"
+assert_source_clean "G2"
+assert_no_point "G2"
+AFTER_ARTS="$(ls "$DEST"/fintrack_*.sql.gpg 2>/dev/null | wc -l | tr -d ' ')"
+[ "$AFTER_ARTS" = "$BEFORE_ARTS" ] && ok "G2: the partial artifact was removed ($AFTER_ARTS present, as before)" \
+  || bad "G2: a partial artifact survived ($BEFORE_ARTS -> $AFTER_ARTS)"
+cp "$ROOT/official_data.keep" "$WORK/official_data.txt"; rm -f "$ROOT/official_data.keep"
+
+head2 "G3 a failing encryption pipeline releases the holder"
+mkdir -p "$ROOT/fakegpg"; printf '#!/bin/sh\nexit 2\n' > "$ROOT/fakegpg/gpg"; chmod +x "$ROOT/fakegpg/gpg"
+FAKEGPG="$(cygpath -u "$ROOT/fakegpg" 2>/dev/null || printf '%s' "$ROOT/fakegpg")"
+rc=0; PATH="$FAKEGPG:$PATH" cap_run g_failgpg || rc=$?
+[ "$rc" != "0" ] && ok "G3: capture exited $rc" || bad "G3: capture exited 0 although encryption failed"
+assert_no_ok g_failgpg "G3"
+assert_source_clean "G3"
+assert_no_point "G3"
+rm -rf "$ROOT/fakegpg"
+
+head2 "G4 a failing inventory releases the holder"
+# The fault has to live in the inventory template, which is in the repository, so
+# the three files capture.sh reads are copied out and only the copy is broken.
+BADINV="$ROOT/f1a_badinv"; rm -rf "$BADINV"; mkdir -p "$BADINV"
+cp "$F1A/capture.sh" "$F1A/lib.sh" "$F1A/inventory.sql.tmpl" "$BADINV/"
+printf '\nselect 1 / 0 \\g @OUT@/97_inventory_fault.txt\n' >> "$BADINV/inventory.sql.tmpl"
+rc=0; cap_run g_failinv "$BADINV" || rc=$?
+[ "$rc" != "0" ] && ok "G4: capture exited $rc" || bad "G4: capture exited 0 although the inventory failed"
+assert_no_ok g_failinv "G4"
+assert_source_clean "G4"
+assert_no_point "G4"
+rm -rf "$BADINV"
+
+# A signal has to arrive while the holder is open, and against the synthetic
+# source a whole capture takes a couple of seconds, so "signal it as soon as the
+# snapshot appears" is a race the run can win. One dump pass is made to wait
+# instead, which puts a known, long window in the middle of the run.
+G_PASS_DELAY=8
+slow_data_pass() {
+  cp "$WORK/official_data.txt" "$ROOT/official_data.slowkeep"
+  { printf 'sleep %s\n' "$G_PASS_DELAY"; cat "$ROOT/official_data.slowkeep"; } > "$WORK/official_data.txt"
+}
+restore_data_pass() {
+  cp "$ROOT/official_data.slowkeep" "$WORK/official_data.txt"
+  rm -f "$ROOT/official_data.slowkeep"
+}
+# The dump pass and GnuPG outlive the signalled shell, and a running pg_dump is
+# itself a session with an open transaction, so the source is only asked about
+# once those stragglers are certainly done.
+settle_pass() { sleep $((G_PASS_DELAY + 4)); }
+
+head2 "G5 handled signals release the holder"
+slow_data_pass
+for sig in INT TERM; do
+  rm -rf "$WORK/inv_prod"; mkdir -p "$WORK/inv_prod"
+  rm -f "$LOGS/cap_g_sig$sig.log"
+  set -m
+  bash "$F1A/capture.sh" "$F1A" "$WORK" "$DEST" > "$LOGS/cap_g_sig$sig.log" 2>&1 &
+  CAPPID=$!
+  set +m
+  for _ in $(seq 1 90); do grep -q "encrypting to" "$LOGS/cap_g_sig$sig.log" 2>/dev/null && break; sleep 1; done
+  sleep 2
+  kill -"$sig" "$CAPPID" 2>/dev/null
+  SRC_RC=0; wait "$CAPPID" || SRC_RC=$?
+  [ "$SRC_RC" != "0" ] && ok "G5/$sig: capture exited $SRC_RC" || bad "G5/$sig: capture exited 0"
+  assert_no_ok "g_sig$sig" "G5/$sig"
+  settle_pass
+  assert_source_clean "G5/$sig"
+  assert_no_point "G5/$sig"
+done
+restore_data_pass
+
+# --- the release helper itself, driven directly -----------------------------
+cat > "$ROOT/holder_harness.sh" <<'EOS'
+# Harness: arm the holder bookkeeping, plant the identity given on the command
+# line, and release twice. $1 lib dir, $2 identity file, $3 identity line.
+set -uo pipefail
+. "$1/lib.sh"
+rec_holder_arm "$2"
+printf '%s\n' "$3" > "$2"
+rc1=0; rec_holder_release || rc1=$?
+rc2=0; rec_holder_release || rc2=$?
+printf 'release_rc=%s second_rc=%s\n' "$rc1" "$rc2"
+EOS
+
+head2 "G6 a stale identifier never costs an unrelated session its backend"
+"${SRCQ[@]}" -d "$SRC_DB" -c "begin; select pg_sleep(600);" > "$LOGS/g6_decoy.log" 2>&1 &
+DECOY_SH=$!
+DECOY_PID=""
+for _ in $(seq 1 30); do
+  DECOY_PID="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select pid from pg_stat_activity where datname = '$SRC_DB' and query like '%pg_sleep(600)%' and pid <> pg_backend_pid() limit 1" 2>/dev/null)"
+  [ -n "$DECOY_PID" ] && break
+  sleep 1
+done
+if [ -n "$DECOY_PID" ]; then
+  # That pid, but a backend_start microsecond stamp that is not its own: exactly
+  # what a work directory left over from an earlier run, or a reused pid, looks
+  # like. Only a full identity match may terminate anything.
+  G6_OUT="$(REC_HOLDER_TRIES=2 REC_HOLDER_WAIT=1 \
+    bash "$ROOT/holder_harness.sh" "$F1A" "$ROOT/g6_id.txt" "$DECOY_PID|1" 2>&1)"
+  printf '  %s\n' "$(printf '%s' "$G6_OUT" | tr '\n' ' ')"
+  STILL="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select count(*) from pg_stat_activity where pid = $DECOY_PID" 2>/dev/null || echo "?")"
+  [ "$STILL" = "1" ] && ok "G6: the unrelated session (backend $DECOY_PID) is untouched" \
+    || bad "G6: the unrelated session was terminated (count=$STILL)"
+  printf '%s' "$G6_OUT" | grep -q "release_rc=0 second_rc=0" \
+    && ok "G6: no matching backend is a confirmed release, and the repeat call is a no-op" \
+    || bad "G6: unexpected release result"
+else
+  bad "G6: could not start the decoy session"
+fi
+kill "$DECOY_SH" 2>/dev/null || true
+reap_source
+rm -f "$ROOT/g6_id.txt"
+
+head2 "G7 a release that cannot be confirmed is a failure, not a pass"
+"${SRCQ[@]}" -d "$SRC_DB" -c "begin; select pg_sleep(600);" > "$LOGS/g7_holder.log" 2>&1 &
+G7_SH=$!
+G7_ID=""
+for _ in $(seq 1 30); do
+  G7_ID="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select pid || '|' || (extract(epoch from backend_start) * 1000000)::bigint from pg_stat_activity where datname = '$SRC_DB' and query like '%pg_sleep(600)%' and pid <> pg_backend_pid() limit 1" 2>/dev/null)"
+  [ -n "$G7_ID" ] && break
+  sleep 1
+done
+if [ -n "$G7_ID" ]; then
+  rc=0
+  G7_OUT="$(PGPORT="$DEAD_PORT" REC_HOLDER_TRIES=2 REC_HOLDER_WAIT=1 REC_HOLDER_CONNECT_TIMEOUT=3 \
+    bash "$ROOT/holder_harness.sh" "$F1A" "$ROOT/g7_id.txt" "$G7_ID" 2>&1)" || rc=$?
+  printf '%s' "$G7_OUT" | grep -q "release_rc=1" \
+    && ok "G7: an unanswerable server is reported as an unreleased holder" \
+    || { bad "G7: the release claimed success although the server could not be asked"; printf '%s\n' "$G7_OUT"; }
+  printf '%s' "$G7_OUT" | grep -q "\[BLOCKED\] the snapshot holder (backend ${G7_ID%%|*}) could not be confirmed released" \
+    && ok "G7: the diagnosis names the backend to end by hand" || bad "G7: no actionable diagnosis"
+  printf '%s' "$G7_OUT" | grep -qiE "password|postgres://|PGPASSWORD" \
+    && bad "G7: the diagnosis leaked connection details" || ok "G7: the diagnosis carries no credential or connection string"
+  [ -s "$ROOT/g7_id.txt" ] && ok "G7: the identity is kept for diagnosis until release is confirmed" \
+    || bad "G7: the identity was discarded before release was confirmed"
+else
+  bad "G7: could not start the stand-in holder"
+fi
+kill "$G7_SH" 2>/dev/null || true
+reap_source
+rm -f "$ROOT/g7_id.txt" "$ROOT/holder_harness.sh"
+
+head2 "G8 an identifier left in the work directory is never acted on"
+# The defect this section exists for: the work directory is reused between runs,
+# the old code never cleared the identifier it had written there, and a run that
+# failed before writing its own found the previous one's. It terminated whatever
+# now answered to that pid - here a deliberately planted unrelated session - and
+# reported the release as done while its own holder stayed open.
+"${SRCQ[@]}" -d "$SRC_DB" -c "begin; select pg_sleep(600);" > "$LOGS/g8_decoy.log" 2>&1 &
+G8_SH=$!
+G8_PID=""
+for _ in $(seq 1 30); do
+  G8_PID="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select pid from pg_stat_activity where datname = '$SRC_DB' and query like '%pg_sleep(600)%' and pid <> pg_backend_pid() limit 1" 2>/dev/null)"
+  [ -n "$G8_PID" ] && break
+  sleep 1
+done
+if [ -n "$G8_PID" ]; then
+  printf '%s\n' "$G8_PID" > "$WORK/holder_pid.txt"
+  printf '%s\n' "$G8_PID" > "$WORK/holder_id.txt"
+  cp "$WORK/official_data.txt" "$ROOT/official_data.keep"
+  printf 'pg_dump \\\n    --no-such-option-exists\n' > "$WORK/official_data.txt"
+  rc=0; cap_run g_stale || rc=$?
+  [ "$rc" != "0" ] && ok "G8: capture exited $rc" || bad "G8: capture exited 0 although a pass failed"
+  assert_no_ok g_stale "G8"
+  STILL="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select count(*) from pg_stat_activity where pid = $G8_PID" 2>/dev/null || echo "?")"
+  [ "$STILL" = "1" ] && ok "G8: the planted session (backend $G8_PID) survived the failed capture" \
+    || bad "G8: the failed capture terminated an unrelated session (count=$STILL)"
+  OWN="$("${SRCQ[@]}" -At -d "$SRC_DB" -c "select count(*) from pg_stat_activity where datname = '$SRC_DB' and pid not in ($G8_PID, pg_backend_pid()) and (xact_start is not null or query like 'select pg_sleep%')" 2>/dev/null || echo "?")"
+  [ "$OWN" = "0" ] && ok "G8: and its own holder is gone from the server all the same" \
+    || bad "G8: the run's own holder is still open ($OWN session(s)) while a stale identifier was present"
+  cp "$ROOT/official_data.keep" "$WORK/official_data.txt"; rm -f "$ROOT/official_data.keep"
+else
+  bad "G8: could not start the planted session"
+fi
+kill "$G8_SH" 2>/dev/null || true
+reap_source
+rm -f "$WORK/holder_pid.txt"
+
+head2 "G9 losing the identity file mid-run does not hide an open holder"
+# The identity file is only how psql hands the identity over. Once a holder is
+# open, the process that must release it keeps that identity itself, so a work
+# directory that is cleared, synced away or clobbered between the snapshot and
+# the failure cannot turn a live holder into a silent success.
+slow_data_pass
+rm -rf "$WORK/inv_prod"; mkdir -p "$WORK/inv_prod"
+rm -f "$LOGS/cap_g_lostid.log"
+set -m
+bash "$F1A/capture.sh" "$F1A" "$WORK" "$DEST" > "$LOGS/cap_g_lostid.log" 2>&1 &
+LOSTPID=$!
+set +m
+for _ in $(seq 1 90); do grep -q "encrypting to" "$LOGS/cap_g_lostid.log" 2>/dev/null && break; sleep 1; done
+sleep 1
+rm -f "$WORK/holder_id.txt" "$WORK/holder_pid.txt"
+if [ -e "$WORK/holder_id.txt" ]; then bad "G9: could not remove the identity file"
+else ok "G9: the identity file was removed while the holder was open"; fi
+kill -TERM "$LOSTPID" 2>/dev/null
+LOST_RC=0; wait "$LOSTPID" || LOST_RC=$?
+[ "$LOST_RC" != "0" ] && ok "G9: capture exited $LOST_RC" || bad "G9: capture exited 0"
+assert_no_ok g_lostid "G9"
+settle_pass
+assert_source_clean "G9"
+assert_no_point "G9"
+restore_data_pass
+
 head2 "summary"
 printf '  passed: %s\n  failed: %s\n' "$PASSED" "$FAILED"
 if [ "$FAILED" = "0" ]; then printf '\n[SELFTEST] PASS\n'; exit 0; fi

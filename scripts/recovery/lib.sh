@@ -410,6 +410,163 @@ rec_cleanup_init() {
   trap 'printf "\n[HUP] cleaning up\n" >&2; exit 129' HUP
 }
 
+# ------------------------------------------------------- snapshot holder ---
+# A capture holds one exported snapshot open in a dedicated psql session so that
+# every dump pass sees the same instant. That session also holds ACCESS SHARE on
+# every table it touched, so releasing it is mandatory on every exit path: a
+# leaked holder blocks the next DDL against lock_timeout and pins xmin.
+#
+# Releasing it is not the same as ending the local psql process. The backend
+# only notices a dead client the next time it touches the socket, so release is
+# confirmed by asking PostgreSQL, never by the local process having gone.
+#
+# IDENTITY. The session records (backend pid, backend_start as integer
+# microseconds) into an identity file before it opens its transaction. Both
+# halves must match before anything is terminated: a pid alone is not an
+# identity, because pids are reused and a stale identity file from an earlier
+# run would otherwise aim pg_terminate_backend at an unrelated session.
+# Recording it before BEGIN also closes the window the old code had: a run that
+# died between exporting the snapshot and writing the pid file left a holder
+# that cleanup could neither name nor see.
+#
+# LIMITS. SIGKILL of this script, a power loss or an unreachable server cannot
+# be covered from here: nothing runs, or nothing can be asked. Those leave the
+# holder for the operator, which is why an unconfirmed release is a non-zero
+# exit with the pid printed, not a silent success.
+REC_HOLDER_IDFILE=""
+REC_HOLDER_ID=""
+REC_HOLDER_CHILD=""
+REC_HOLDER_RELEASED=0
+REC_HOLDER_ARMED=0
+# Bounded by construction: at most TRIES * (connect timeout + statement timeout
+# + WAIT) seconds, so cleanup cannot hang a run waiting on a dead server.
+REC_HOLDER_TRIES="${REC_HOLDER_TRIES:-5}"
+REC_HOLDER_WAIT="${REC_HOLDER_WAIT:-2}"
+REC_HOLDER_CONNECT_TIMEOUT="${REC_HOLDER_CONNECT_TIMEOUT:-10}"
+REC_HOLDER_STATEMENT_TIMEOUT="${REC_HOLDER_STATEMENT_TIMEOUT:-10s}"
+REC_HOLDER_CHILD_GRACE="${REC_HOLDER_CHILD_GRACE:-5}"
+
+# rec_holder_arm <identity-file>: call before the holder session is started.
+# Removes any identity left by an earlier run, so cleanup can never act on one.
+rec_holder_arm() {
+  REC_HOLDER_IDFILE="${1:?rec_holder_arm needs an identity file}"
+  REC_HOLDER_ID=""
+  REC_HOLDER_CHILD=""
+  REC_HOLDER_RELEASED=0
+  REC_HOLDER_ARMED=1
+  rm -f "$REC_HOLDER_IDFILE" 2>/dev/null || true
+  [ ! -e "$REC_HOLDER_IDFILE" ] \
+    || rec_die "cannot clear a previous run's snapshot-holder identity at $REC_HOLDER_IDFILE"
+}
+
+rec_holder_adopt_child() { REC_HOLDER_CHILD="${1:-}"; }
+
+# rec_holder_note_identity: take what the holder session wrote into the process
+# that has to release it. The file is only psql's way of handing the identity
+# over; once it is in memory, losing or clearing the work directory later can no
+# longer hide an open holder.
+rec_holder_note_identity() {
+  [ -s "$REC_HOLDER_IDFILE" ] || return 1
+  REC_HOLDER_ID="$(tr -d ' \r\n' < "$REC_HOLDER_IDFILE")"
+  [ -n "$REC_HOLDER_ID" ]
+}
+
+# The psql lines that record the identity. They must be emitted before BEGIN,
+# and after \set ON_ERROR_STOP on, so a failed write stops the session instead
+# of leaving an unnameable holder behind.
+rec_holder_sql_prologue() {
+  printf 'select pg_backend_pid() || %s || (extract(epoch from backend_start) * 1000000)::bigint\n' "'|'"
+  printf '  from pg_stat_activity where pid = pg_backend_pid() \\g %s\n' "$REC_HOLDER_IDFILE"
+}
+
+# Internal: one short-lived question to the server. Non-zero means the question
+# could not be asked, which is never the same as a "no" answer.
+rec_holder_ask() {
+  PGCONNECT_TIMEOUT="$REC_HOLDER_CONNECT_TIMEOUT" \
+    psql -X -At -q -c "set statement_timeout = '$REC_HOLDER_STATEMENT_TIMEOUT'" -c "$1" 2>/dev/null
+}
+
+# Internal: end the local psql client, bounded, then reap it.
+rec_holder_stop_child() {
+  local i
+  [ -n "$REC_HOLDER_CHILD" ] || return 0
+  kill -0 "$REC_HOLDER_CHILD" 2>/dev/null || { wait "$REC_HOLDER_CHILD" 2>/dev/null || true; return 0; }
+  kill -TERM "$REC_HOLDER_CHILD" 2>/dev/null || true
+  for i in $(seq 1 "$REC_HOLDER_CHILD_GRACE"); do
+    kill -0 "$REC_HOLDER_CHILD" 2>/dev/null || break
+    sleep 1
+  done
+  if kill -0 "$REC_HOLDER_CHILD" 2>/dev/null; then kill -KILL "$REC_HOLDER_CHILD" 2>/dev/null || true; fi
+  wait "$REC_HOLDER_CHILD" 2>/dev/null || true
+  return 0
+}
+
+# rec_holder_release: 0 only when PostgreSQL itself confirms the holder is gone,
+# or when no transaction can have been opened at all. Idempotent and re-entrant.
+rec_holder_release() {
+  [ "$REC_HOLDER_ARMED" = "1" ] || return 0
+  if [ "$REC_HOLDER_RELEASED" = "1" ]; then return 0; fi
+  local raw="$REC_HOLDER_ID" pid="" started="" left="" i
+  if [ -z "$raw" ] && [ -s "$REC_HOLDER_IDFILE" ]; then raw="$(tr -d ' \r\n' < "$REC_HOLDER_IDFILE")"; fi
+  rec_holder_stop_child
+
+  if [ -z "$raw" ]; then
+    # No identity was ever recorded. The prologue runs before BEGIN, so the
+    # session cannot have exported a snapshot or opened a transaction; and with
+    # the client gone an idle backend ends with its socket.
+    if [ -n "$REC_HOLDER_CHILD" ] && kill -0 "$REC_HOLDER_CHILD" 2>/dev/null; then
+      printf '\n[BLOCKED] the snapshot-holder client (local pid %s) will not stop and never\n' "$REC_HOLDER_CHILD" >&2
+      printf '          recorded its backend identity: check pg_stat_activity by hand before\n' >&2
+      printf '          applying any migration.\n' >&2
+      return 1
+    fi
+    REC_HOLDER_RELEASED=1
+    printf '  snapshot holder: none was ever opened (no transaction had begun)\n'
+    return 0
+  fi
+
+  pid="${raw%%|*}"; started="${raw#*|}"
+  case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+  case "$started" in ''|*[!0-9]*) started="" ;; esac
+  if [ -z "$pid" ] || [ -z "$started" ] || [ "$started" = "$raw" ]; then
+    printf '\n[BLOCKED] the snapshot-holder identity file is unreadable, so no backend can be\n' >&2
+    printf '          named for release. Check pg_stat_activity by hand before applying any\n' >&2
+    printf '          migration; the file is kept at %s for diagnosis.\n' "$REC_HOLDER_IDFILE" >&2
+    return 1
+  fi
+
+  # Both halves of the identity are matched, so a reused pid or a stale file can
+  # never cost an unrelated session its backend.
+  local whose="pid = $pid and (extract(epoch from backend_start) * 1000000)::bigint = $started"
+  local hit=""
+  for i in $(seq 1 "$REC_HOLDER_TRIES"); do
+    hit="$hit$(rec_holder_ask "select pg_terminate_backend(pid) from pg_stat_activity where $whose" 2>/dev/null || true)"
+    left="$(rec_holder_ask "select count(*) from pg_stat_activity where $whose" || true)"
+    case "$left" in
+      0) REC_HOLDER_RELEASED=1
+         rm -f "$REC_HOLDER_IDFILE" 2>/dev/null || true
+         if [ -n "$hit" ]; then
+           printf '  snapshot holder: backend %s terminated, and pg_stat_activity confirms it is gone\n' "$pid"
+         else
+           # Nothing answered to the full identity, so this run's backend had
+           # already ended. Whatever holds that pid now is somebody else's.
+           printf '  snapshot holder: no open backend matches this run (pid %s is not it any more)\n' "$pid"
+         fi
+         return 0 ;;
+      '') left="(the server could not be asked)" ;;
+    esac
+    [ "$i" = "$REC_HOLDER_TRIES" ] || sleep "$REC_HOLDER_WAIT"
+  done
+
+  printf '\n[BLOCKED] the snapshot holder (backend %s) could not be confirmed released: %s.\n' "$pid" "$left" >&2
+  printf '          It holds a transaction snapshot and ACCESS SHARE locks on the captured\n' >&2
+  printf '          tables. End it before applying any migration:\n' >&2
+  printf '            select pg_terminate_backend(%s) from pg_stat_activity\n' "$pid" >&2
+  printf '             where pid = %s and (extract(epoch from backend_start)*1000000)::bigint = %s;\n' "$pid" "$started" >&2
+  printf '          The identity is kept at %s until release is confirmed.\n' "$REC_HOLDER_IDFILE" >&2
+  return 1
+}
+
 # ----------------------------------------------------------------- manifest ---
 # The parts an artifact must contain, declared once and asserted by both the
 # capture and the verification. "history" is captured separately because the
